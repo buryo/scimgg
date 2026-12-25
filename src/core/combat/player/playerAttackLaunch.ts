@@ -16,6 +16,7 @@ import type { PendingConflictionAttack } from './confliction';
 import { updatePendingConflictionAttack } from './confliction';
 import { captureEquipmentHitEffects } from './equipmentHitEffects';
 import type { FirstPartyPlayerAttackResult } from './firstPartyPlayerAttack';
+import { kerisSunKillHeal } from './kerisPartisanOfTheSun';
 import { BLOOD_FURY_SPOTANIM, rollBloodFury, SANGUINESTI_HEAL_SPOTANIM, SANGUINESTI_STAFF } from './onHitPassives';
 import type { PlayerAutoAttackDeps } from './PlayerAutoAttackSystem';
 import { clearPlayerAttackIntent } from './playerAttackIntent';
@@ -49,6 +50,8 @@ type PlayerAttackLaunchInput = {
    * and one that ends the attack interaction once launched.
    */
   readonly manualCast: boolean;
+  /** The attack starts though the attack delay is running (`EncounterEngineRules.playerAttackIgnoresDelay`). */
+  readonly ignoreAttackDelay?: boolean;
   readonly isSpecialAttack: boolean;
   readonly specialAttackDef: SpecialAttackDef | undefined;
   readonly outgoingDamageMultiplier: number;
@@ -105,10 +108,17 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
     hpAtLaunch: supplemental.target.vitals.hp,
     forcedMisses: supplemental.hits.map((hit) => isForcedMiss(input, supplemental.target, hit)),
   }));
-  const onKillEffect = input.isSpecialAttack ? input.specialAttackDef?.onKillEffect : undefined;
+  const onKillEffect = input.isSpecialAttack
+    ? input.specialAttackDef?.onKillEffect
+    : input.manualCast
+      ? undefined
+      : kerisSunKillHeal(input.player.equipment.weapon, input.deps.encounterRules?.raid);
   const targetHpAtLaunch = input.target.vitals.hp;
   const equipmentHitEffects = captureEquipmentHitEffects(input.player.equipment, input.formulaStyle);
   const accuracySucceeded = !forcedMiss && firstHit.accurate;
+  // The primary hit's rolled effects, kept for the launch notification: resolveAttack rolls them
+  // before onAttackStarted runs.
+  let firstHitPostHitEffects: readonly SpecialAttackEffect[] | undefined;
   const playerAttackBridge = {
     events: input.deps.tickEvents,
     infiniteHealth: input.deps.infiniteHealth,
@@ -117,25 +127,29 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
     specDamageMultiplier: input.specialAttackDamageMultiplier,
     resolveTargetHitDamage: input.deps.resolveTargetHitDamage,
     getAttackSpeed: () => input.finalSpeed,
-    resolveAttack: (): Partial<AttackResolution> => ({
-      style: firstHit.style,
-      attackKind: firstHit.attackKind,
-      rolledDamage: firstHit.damage,
-      accuracySucceeded,
-      impactDelayTicks: firstHit.impactDelayTicks,
-      spellId: input.spellId,
-      usingSpecialAttack: input.isSpecialAttack,
-      onKillEffect,
-      postHitEffects: rollPostHitEffects(),
-      equipmentHitEffects,
-      weaponId: input.player.equipment.weapon,
-      ammoId: input.resources.kind === 'ammo' ? input.resources.ammoId : undefined,
-      ammoSource: input.resources.source,
-      expectedHit: input.expectedHit,
-      sourceSelfDamageRatio: accuracySucceeded ? firstHit.procSelfDamageRatio : undefined,
-      ...(input.ricochets === undefined ? {} : { ricochets: input.ricochets }),
-      ...(input.weaponMotion === undefined ? {} : { weaponMotion: input.weaponMotion }),
-    }),
+    resolveAttack: (): Partial<AttackResolution> => {
+      firstHitPostHitEffects = rollPostHitEffects();
+      return {
+        style: firstHit.style,
+        attackKind: firstHit.attackKind,
+        rolledDamage: firstHit.damage,
+        maxDamage: firstHit.maxDamage,
+        accuracySucceeded,
+        impactDelayTicks: firstHit.impactDelayTicks,
+        spellId: input.spellId,
+        usingSpecialAttack: input.isSpecialAttack,
+        onKillEffect,
+        postHitEffects: firstHitPostHitEffects,
+        equipmentHitEffects,
+        weaponId: input.player.equipment.weapon,
+        ammoId: input.resources.kind === 'ammo' ? input.resources.ammoId : undefined,
+        ammoSource: input.resources.source,
+        expectedHit: input.expectedHit,
+        sourceSelfDamageRatio: accuracySucceeded ? firstHit.procSelfDamageRatio : undefined,
+        ...(input.ricochets === undefined ? {} : { ricochets: input.ricochets }),
+        ...(input.weaponMotion === undefined ? {} : { weaponMotion: input.weaponMotion }),
+      };
+    },
     onDamageApplied: (info: DamageAppliedInfo): void => input.deps.onDamageApplied(info),
     onAttackStarted: (): void => {
       // Healing resolves HERE, on the fire tick, not on the hitsplat — see {@link LaunchHeal}. For
@@ -189,7 +203,17 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
         attackKind: firstHit.attackKind,
         accurate: accuracySucceeded,
         rolledDamage: firstHit.damage,
+        ...(remainingHits.length === 0
+          ? {}
+          : {
+              additionalHits: remainingHits.map((hit) => ({
+                attackType: hit.style,
+                accurate: !forcedMiss && hit.accurate,
+                rolledDamage: hit.damage,
+              })),
+            }),
         ...(input.spellId === undefined ? {} : { spellId: input.spellId }),
+        ...(firstHitPostHitEffects?.some(({ effect }) => effect === 'poison') ? { carriesPoison: true as const } : {}),
       });
     },
   };
@@ -197,6 +221,7 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
   if (
     !input.deps.combatSystem.processAttack(input.deps.world, input.player, input.target, playerAttackBridge, {
       acceptKillTickTarget: input.manualCast,
+      ignoreAttackDelay: input.ignoreAttackDelay === true,
     })
   )
     return;
@@ -212,6 +237,7 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
             style: hit.style,
             attackKind: hit.attackKind,
             rolledDamage: hit.damage,
+            ...(hit.maxDamage === undefined ? {} : { maxDamage: hit.maxDamage }),
             accuracySucceeded: supplemental.forcedMisses[hitIndex] !== true && hit.accurate,
             impactDelayTicks: hit.impactDelayTicks,
             spellId: input.spellId,
@@ -263,6 +289,7 @@ export function launchPlayerAttack(input: PlayerAttackLaunchInput): void {
         launchTick: input.deps.world.tick,
         impactTick: input.deps.world.tick + hit.impactDelayTicks,
         rolledDamage: hit.damage,
+        ...(hit.maxDamage === undefined ? {} : { maxDamage: hit.maxDamage }),
         accuracySucceeded: !forcedMiss && hit.accurate,
         usingSpecialAttack: input.isSpecialAttack,
         onKillEffect,

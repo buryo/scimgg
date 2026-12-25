@@ -3,6 +3,7 @@ import { useReplayPresentation, useReportMinimapZoom } from '../contexts/ReplayP
 import { getArenaTileExtent } from '../core/encounters/mapFootprint';
 import type { ReplayClickType } from '../core/ReplayRecorder';
 import { DEFAULT_COMPACT_ORBS_POSITION, type UIPosition } from '../hooks/usePersistedSettings';
+import { isLayoutKeyHeld } from '../input/holdKeys';
 import {
   OSM_COMPASS_MASK,
   OSM_COMPASS_RING_HIDDEN,
@@ -74,6 +75,8 @@ interface MinimapProps {
    * Default: the origin square alone.
    */
   arenaBlock?: readonly MapSquareBlockEntry[];
+  /** The map level whose terrain is drawn: the encounter's arena level. Default: level 0. */
+  mapLevel?: number;
   /** Initial camera yaw for first render. Use the imperative handle for updates. */
   initialCameraYaw?: number;
   speedMultiplier?: number;
@@ -102,7 +105,7 @@ interface MinimapProps {
   viewportWidth?: number;
   viewportHeight?: number;
   exclusionRects?: Array<{ left: number; top: number; right: number; bottom: number }>;
-  /** Suppresses Alt-drag. Set in fixed layout, where the minimap is pinned to the frame. */
+  /** Suppresses layout drags. Set in fixed layout, where the minimap is pinned to the frame. */
   locked?: boolean;
   fixedLayout?: boolean;
   /**
@@ -305,11 +308,11 @@ export function minimapCssScale(osrsZoom: number, clipSize: number): number {
 }
 
 /**
- * Exported so the Alt-key bypass and zoom-clamping math can be unit-tested
+ * Exported so the layout-key bypass and zoom-clamping math can be unit-tested
  * without a full Minimap render (which requires a heavy `SimulationState` mock).
  *
- * Alt+wheel → no-op. The event bubbles up to DraggablePanel's window-level
- * listener, which uses Alt+wheel as the global UI-scale gesture.
+ * With the Adjust layout key held → no-op. The event bubbles up to DraggablePanel's window-level
+ * listener, which reads it as the global UI-scale gesture.
  */
 /** Stable identity, so an inert wheel handler does not rebind the listener every render. */
 const NO_ZOOM_CHANGE = () => {};
@@ -332,7 +335,7 @@ export function createMinimapWheelHandler(
   setMinimapZoom: (updater: (prev: number) => number) => void,
 ): (e: WheelEvent) => void {
   return (e: WheelEvent) => {
-    if (e.altKey) return;
+    if (isLayoutKeyHeld(e)) return;
     e.preventDefault();
     e.stopPropagation();
     setMinimapZoom((prev) => {
@@ -353,6 +356,7 @@ export const Minimap = forwardRef<MinimapHandle, MinimapProps>(function Minimap(
     minimapNpcDotUrl,
     mapSquare,
     arenaBlock = ORIGIN_SQUARE_BLOCK,
+    mapLevel = 0,
     initialCameraYaw = 180,
     speedMultiplier = 1,
     arenaBounds,
@@ -536,14 +540,15 @@ export const Minimap = forwardRef<MinimapHandle, MinimapProps>(function Minimap(
 
   const blendedUnderlayHsls = useMemo(
     () =>
-      loadedSquares?.squares.map((data) => (data && underlayLoader ? blendUnderlays(data, underlayLoader, 0) : null)) ??
-      [],
-    [loadedSquares, underlayLoader],
+      loadedSquares?.squares.map((data) =>
+        data && underlayLoader ? blendUnderlays(data, underlayLoader, mapLevel) : null,
+      ) ?? [],
+    [loadedSquares, underlayLoader, mapLevel],
   );
 
   const tileLights = useMemo(
-    () => loadedSquares?.squares.map((data) => (data ? computeTileLights(data, 0) : null)) ?? [],
-    [loadedSquares],
+    () => loadedSquares?.squares.map((data) => (data ? computeTileLights(data, mapLevel) : null)) ?? [],
+    [loadedSquares, mapLevel],
   );
 
   const overlayHslMap = useMemo(
@@ -586,7 +591,7 @@ export const Minimap = forwardRef<MinimapHandle, MinimapProps>(function Minimap(
     const imgData = new ImageData(raster.width, raster.height);
     const pixels = new Uint32Array(imgData.data.buffer);
 
-    const level = 0;
+    const level = mapLevel;
 
     raster.squares.forEach((square, index) => {
       const mapData = loadedSquares.squares[index];
@@ -610,7 +615,7 @@ export const Minimap = forwardRef<MinimapHandle, MinimapProps>(function Minimap(
     });
 
     return imgData;
-  }, [raster, loadedSquares, blendedUnderlayHsls, tileLights, overlayHslMap]);
+  }, [raster, loadedSquares, blendedUnderlayHsls, tileLights, overlayHslMap, mapLevel]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

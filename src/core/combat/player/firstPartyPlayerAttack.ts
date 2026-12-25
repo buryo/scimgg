@@ -8,7 +8,7 @@ import type { EncounterEngineContext, EncounterEngineRules } from '../../encount
 import type { ResolvedAttackResources } from '../attackResources';
 import type { CombatFormulaStyle } from '../formulas';
 import type { PlayerAttackDelivery } from '../playerAttackPlanning';
-import { scalePlayerAttackMaximum, transformPlayerAttackPlan } from '../playerAttackPlanTransforms';
+import { scalePlayerAttackMaximum, transformPlayerAttackPlan, withoutHitEffects } from '../playerAttackPlanTransforms';
 import type { StandardAccuracyMode } from '../playerAttackProfiles';
 import { projectPlayerAttack } from '../playerAttackProjection';
 import { resolvePlayerAttack } from '../playerAttackResolution';
@@ -66,6 +66,12 @@ export type FirstPartyPlayerAttackInput = {
 export type FirstPartyPlayerAttackResult = {
   readonly hits: readonly {
     readonly damage: number;
+    /**
+     * The highest `damage` this hit's own roll could give, for the max-hit splat
+     * (`AttackResolution.maxDamage`). Absent when its bolt effect or accurate-hit bonus activated:
+     * no evidence says what such a hit's maximum is.
+     */
+    readonly maxDamage?: number;
     readonly accurate: boolean;
     readonly style: PlayerAttackDelivery['style'];
     readonly attackKind: PlayerAttackDelivery['attackKind'];
@@ -210,6 +216,8 @@ export function planFirstPartyPlayerAttack(
     targetMagicLevel: input.target.formulaStats?.levels.magic,
     targetMagicAttackBonus: input.target.formulaStats?.offensive.magic,
     targetCurrentHp: input.target.vitals?.hp,
+    targetMaxHp: input.target.vitals?.maxHp,
+    raid: input.encounterRules?.raid,
     playerCurrentHp: input.player.vitals?.hp ?? input.player.stats.hitpoints.current,
     playerMaxHp: input.player.vitals?.maxHp ?? input.player.stats.hitpoints.max,
     playerMissingPrayerPoints: input.player.stats.prayer.max - input.player.stats.prayer.current,
@@ -250,6 +258,7 @@ export function planFirstPartyPlayerAttack(
         : { ...input.application, targetHitCap: input.target.incomingHitCap },
     profile,
     manualCast: input.manualCast,
+    raid: input.encounterRules?.raid,
     standardAccuracyMode: input.standardAccuracyMode,
     ...specialDefenceStyle(input),
     ...(input.isSpecialAttack &&
@@ -324,9 +333,11 @@ export function resolveFirstPartyPlayerAttack(
   if (sharedAccuracy !== undefined) return resolveWithSharedAccuracy(plan, random, sharedAccuracy);
   const resolved = resolvePlayerAttack(plan, random);
   const projection = projectPlayerAttack(plan);
+  const maxima = projectPlayerAttack(withoutHitEffects(plan)).hits;
   return {
-    hits: resolved.hits.map((hit) => ({
+    hits: resolved.hits.map((hit, index) => ({
       damage: hit.rolledDamage,
+      ...(hit.procActivated === true ? {} : { maxDamage: maxima[index]?.maximumRolledDamage ?? 0 }),
       accurate: hit.gatePassed && hit.accuracySucceeded,
       style: hit.style,
       attackKind: hit.attackKind,

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CHAT_HIGHLIGHT_COLORS } from '../core/events/gameMessages';
 import type { OverheadTextSegment } from '../core/events/types';
+import { isLayoutKeyHeld } from '../input/holdKeys';
 import { makeWheelDetentReader } from '../input/wheelDetents';
 import {
   FIXED_CHAT,
@@ -21,6 +22,7 @@ import {
   type Rect,
 } from '../layout/osrsClientLayout';
 import { CHATBOX, SCROLLBAR } from '../resourcePack';
+import { LOCAL_PLAYER_NAME } from '../types/player';
 import type { ChatLogEntry } from './chatLog';
 import './Chatbox.css';
 import { CHAT_ARROW_STEP, CHAT_WHEEL_STEP, chatScrollFromDragger, chatScrollGeometry } from './chatboxScroll';
@@ -83,12 +85,8 @@ const FONT_SIZE = 16;
  */
 const TAB_LABEL_COLOR = '#ffffff';
 
-/**
- * The client shows the local player's display name and a caret on the input row.
- * "Player" is what Practice's Stats already calls them, so the two agree rather than this
- * inventing a name.
- */
-const INPUT_NAME = 'Player';
+/** The client shows the local player's display name and a caret on the input row. */
+const INPUT_NAME = LOCAL_PLAYER_NAME;
 
 const MESSAGE_ORIGIN_X = FIXED_CHAT_SCROLLAREA.x + FIXED_CHAT_LINE_X;
 
@@ -440,8 +438,8 @@ export const Chatbox = memo(function Chatbox({
   };
 
   const onWheel = (event: React.WheelEvent) => {
-    // Ctrl is the browser's zoom and Alt the panel-resize gesture; both belong to their owners.
-    if (event.ctrlKey || event.altKey) return;
+    // The browser's chords, and the panels' resize gesture on whatever key it is bound to.
+    if (event.ctrlKey || event.altKey || isLayoutKeyHeld(event)) return;
     const notches = wheelNotches(event.nativeEvent);
     if (notches !== 0) scrollBy(notches * CHAT_WHEEL_STEP);
   };
@@ -453,7 +451,7 @@ export const Chatbox = memo(function Chatbox({
   useEffect(() => {
     if (!clickThrough || !visible || !sceneRef) return;
     const onWindowWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.altKey) return;
+      if (event.ctrlKey || event.altKey || isLayoutKeyHeld(event)) return;
       const root = rootRef.current;
       const area = scrollAreaRef.current;
       const scene = sceneRef.current;

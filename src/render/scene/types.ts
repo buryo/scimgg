@@ -1,6 +1,7 @@
 import type { LocWithType } from '../../cache/CacheManager';
 import type { GameEvent } from '../../core/events/types';
 import type { ReplayDisplayFrame } from '../../core/ReplayRecorder';
+import type { EncounterPluginKey } from '../../data/encounterPlugins';
 import type { OverlayTypeLoader, UnderlayTypeLoader } from '../../rs/config/flotype/FloTypeLoader';
 import type { LocModelLoader } from '../../rs/config/loctype/LocModelLoader';
 import type { LocationData, LocTypeInfoLoader, MapLoader } from '../../rs/map/MapLoader';
@@ -31,6 +32,7 @@ import type { NpcTypeLoadConfig } from '../npc/NpcInstanceManager';
 import type { PlayerSpeechInput } from '../overlay/overheadSpeech';
 import type { PlayerOverheadNumbers } from '../overlay/UIOverlayRenderer';
 import type { ScriptedCameraPose } from '../projections/Projection3D';
+import type { LobbyExploreView } from './lobby/lobbyExploreCamera';
 
 export interface SceneOptions {
   renderMode?: '2d' | '3d';
@@ -56,19 +58,26 @@ export interface SceneOptions {
   saturation: number;
   encounterDebugFlags: Record<string, boolean | number>;
   tileIndicatorConfig?: TileIndicatorConfig;
+  /** The Animation Smoothing plugin is on; see `core/animationSmoothing.ts`. */
+  animationSmoothing?: boolean;
   /** The Entity Hider plugin's options; absent or `null` while it is off. */
   entityHider?: EntityHiderOptions | null;
   /** The TzHaar HP Tracker plugin's options; absent or `null` while it is off. */
   tzhaarHpTracker?: TzhaarHpTrackerOptions | null;
+  overheadTextPlugins?: readonly EncounterPluginKey[];
   /** The Inferno and Colosseum Additions plugins' options, each `null` while it is off. */
   pillarAdditions?: PillarAdditionsPlugins | null;
   /** The loaded encounter's plugin's drawing edits (Vardorvis Additions); absent or `null` for none. */
   displayEdits?: SceneDisplayEdits | null;
+  /** The encounters Explore frames in the lobby, while it is open; absent otherwise. */
+  lobbyExplore?: LobbyExploreView;
 }
 
 export interface InteractionState {
   hoveredTile: Coordinate | null;
   targetTile: Coordinate | null;
+  /** The lobby statue whose option the hover text names, in the 3D view; null or absent for none. */
+  hoveredNpcActorId?: string | null;
 }
 
 /**
@@ -147,10 +156,18 @@ export interface NpcHitTestData {
   /** Model-to-world transform (4x4, column-major). */
   modelMatrix: Float32Array;
   readonly depthBias?: number;
+  /** Each face's own depth bias as the cache model has it (-1 for none), which its NPC draws with. */
+  readonly faceBias?: Int8Array;
   /**
    * `true` uses the posed model's projected AABB; absent or false uses per-face hit testing.
    */
   useBoundingBox?: boolean;
+  /**
+   * `true` ranks this model, where one of its faces is drawn under the cursor, above any hit that only
+   * reaches the cursor by its clickbox's margin, however near. For figures picked by sight, as the lobby's
+   * statues are; absent keeps the client's order by depth alone. Per-face hit testing only.
+   */
+  prefersDrawnFaces?: boolean;
 }
 
 export interface CoreSceneBuilder {

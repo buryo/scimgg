@@ -473,6 +473,55 @@ const LEVIATHAN_TILES: TilePackPreset = {
   defaultActive: true,
 };
 
+// User-supplied ToB Verzik export. Region 12611 is Verzik's origin square.
+// Keep the exact alpha byte of the signed ARGB color -2090309528 (#83686868).
+const VERZIK_TILES: TilePackPreset = {
+  id: 'verzik_tiles',
+  name: 'ToB Verzik',
+  description: 'Reference tiles around Verzik and the arena',
+  encounterKind: 'verzik',
+  markers: [
+    [26, 30],
+    [26, 29],
+    [38, 30],
+    [38, 29],
+    [40, 25],
+    [24, 25],
+    [40, 22],
+    [24, 22],
+    [25, 28],
+    [39, 28],
+    [29, 26],
+    [29, 27],
+    [29, 25],
+    [29, 24],
+    [30, 23],
+    [31, 23],
+    [32, 23],
+    [33, 23],
+    [34, 23],
+    [35, 24],
+    [35, 25],
+    [35, 26],
+    [35, 27],
+    [35, 28],
+    [34, 29],
+    [33, 29],
+    [32, 29],
+    [31, 29],
+    [30, 29],
+    [29, 28],
+    [40, 18],
+    [38, 17],
+    [26, 17],
+    [24, 18],
+    [32, 20],
+    [36, 24],
+    [28, 24],
+    [32, 28],
+  ].map(([x, y]) => ({ x, y, color: '#686868', opacity: 0x83 / 0xff })),
+};
+
 function rlTiles(aarrggbb: string, tiles: readonly (readonly [x: number, y: number])[]): TileMarker[] {
   return tiles.map(([x, y]) => rl(x, y, aarrggbb));
 }
@@ -931,6 +980,243 @@ const OLM_PRESETS: TilePackPreset[] = [
   OLM_STANDARD_WEST,
   OLM_SHADOW,
 ];
+
+/**
+ * "General Graardor altar-door": the middle row of the OSRS Wiki's tile markers for the altar-door
+ * method, the row the Wiki uses for every kill after the first. Author: the OSRS Wiki contributors
+ * (CC BY-NC-SA 3.0; listed in THIRD_PARTY_NOTICES.md). Source:
+ * https://oldschool.runescape.wiki/w/Module:Tile_markers/General_Graardor_altar-door.json as shown
+ * on https://oldschool.runescape.wiki/w/General_Graardor/Strategies (retrieved 2026-12-11).
+ * Region 11347 is the encounter's origin square, so `x` and `y` are the export's `regionX` and
+ * `regionY`; the colors and labels are the export's own. The export's west row (x 48), which the
+ * Wiki uses for the first kill only, is left out: the simulator starts from an in-room respawn.
+ * `BANDOS_ALTAR_DOOR` below carries both rows.
+ */
+const BANDOS_ALTAR_DOOR_MIDDLE_ROW: TilePackPreset = {
+  id: 'bandos_altar_door_middle_row',
+  name: 'Altar-Door Middle Row',
+  description: 'The six shooting tiles of the altar-door method, for every kill after the first',
+  encounterKind: 'bandos',
+  link: 'https://oldschool.runescape.wiki/w/General_Graardor/Strategies',
+  defaultActive: true,
+  markers: [
+    rl(54, 42, '#FFFF0000', 'Shoot-Altar'),
+    rl(54, 45, '#FF1DFF00', 'D'),
+    rl(54, 48, '#FFFF0000', 'A'),
+    rl(54, 51, '#FF1DFF00', 'D'),
+    rl(54, 54, '#FFFF0000', 'A'),
+    rl(54, 57, '#FF1DFF00', 'Shoot-Door'),
+  ],
+};
+
+/**
+ * All twelve markers of the same module,
+ * https://oldschool.runescape.wiki/w/Module:Tile_markers/General_Graardor_altar-door.json?oldid=14994143
+ * (its only revision; retrieved 2026-12-14), in the export's order: the west row (x 48), which the
+ * Wiki uses for the first kill on entering the room, then the middle row above. The Wiki has no other
+ * Graardor tile-marker module. Converted as the middle row is: `x` and `y` are `regionX` and
+ * `regionY`. Off by default, as the simulator starts from an in-room respawn; with both packs on,
+ * their shared tiles are identical.
+ */
+const BANDOS_ALTAR_DOOR: TilePackPreset = {
+  id: 'bandos_altar_door',
+  name: 'Altar-Door Both Rows',
+  description: 'The full Wiki altar-door set: the west row for the first kill, the middle row for the rest',
+  encounterKind: 'bandos',
+  link: 'https://oldschool.runescape.wiki/w/General_Graardor/Strategies',
+  markers: [
+    rl(48, 42, '#FFFF0000', 'Shoot-Altar'),
+    rl(48, 48, '#FFFF0000', 'A'),
+    rl(48, 51, '#FF1DFF00', 'D'),
+    rl(48, 54, '#FFFF0000', 'A'),
+    rl(48, 57, '#FF1DFF00', 'Shoot-Door'),
+    rl(48, 45, '#FF1DFF00', 'D'),
+    ...BANDOS_ALTAR_DOOR_MIDDLE_ROW.markers,
+  ],
+};
+
+// The Doom of Mokhaiotl packs use region-local coordinates (14180, map square 55_100, where delves 6 and deeper are
+// fought), which are the simulator's tiles, and keep their authors' colors, which are what the linked videos show.
+
+/**
+ * "Doom deep delve", pack id 89 in the RuneLite Tile Packs plugin (BSD-2-Clause, attributed in
+ * scripts/vendoredNotices.ts), by DefBigbeast (the `link` video). Tiles, labels and colors as published at
+ * https://github.com/TrevorMDev/tile-packs/blob/3f3f87c7d7b96e20cec644294314d732fdb01b77/src/main/resources/com/tilepacks/tilePacks.jsonc
+ * Most of its borders are all but transparent (alpha 1 to 3 of 255), so it leans on RuneLite's fill, stated here as
+ * its default. The plugin's "Doom Sidewalk" pack (id 67) is for the delves before 8 and is not carried.
+ */
+const DOOM_DEEP_DELVE: TilePackPreset = {
+  id: 'doom_deep_delve',
+  name: 'Deep Delve',
+  description: "DefBigbeast's deep delve tiles, labeled D1 to D3 and B (RuneLite Tile Packs)",
+  encounterKind: 'doom',
+  link: 'https://www.youtube.com/watch?v=J20rJ0w37tg',
+  // On by default: the simulator is delve 8, where the deep delve methods start.
+  defaultActive: true,
+  markers: [
+    rl(29, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(30, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(32, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(31, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 35, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 38, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 40, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(32, 40, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(31, 40, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(30, 40, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(29, 40, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 36, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(33, 40, '#03BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(33, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 32, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 36, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 35, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 33, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 32, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 36, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 35, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 33, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 32, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 33, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 34, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 35, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 36, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(26, 49, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(26, 48, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(26, 47, '#64FF5EFB', 'D2', RUNELITE_DEFAULT_FILL),
+    rl(26, 46, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(26, 45, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(29, 43, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(30, 43, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(31, 43, '#64FF5EFB', 'D1', RUNELITE_DEFAULT_FILL),
+    rl(32, 43, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(33, 43, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 45, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 46, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 48, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 49, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 47, '#64FF5EFB', 'D2', RUNELITE_DEFAULT_FILL),
+    rl(25, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(24, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(23, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(21, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(20, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(22, 38, '#64FF5EFB', 'D3', RUNELITE_DEFAULT_FILL),
+    rl(24, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(22, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(21, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(20, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(19, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(24, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(23, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(22, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(21, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(20, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(43, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(42, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(39, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(40, 37, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(39, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(38, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(40, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(41, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(42, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(43, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(42, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(43, 38, '#64FF5EFB', undefined, RUNELITE_DEFAULT_FILL),
+    rl(40, 38, '#64FF5EFB', 'D3', RUNELITE_DEFAULT_FILL),
+    rl(41, 38, '#64FF5EFB', 'D3', RUNELITE_DEFAULT_FILL),
+    rl(23, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(39, 31, '#01BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(41, 37, '#02BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(27, 43, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(26, 43, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 42, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 41, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(25, 40, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 40, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 41, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(37, 42, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(36, 43, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(35, 43, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 43, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(22, 47, '#57BCECB8', 'B', RUNELITE_DEFAULT_FILL),
+    rl(31, 47, '#57BCECB8', 'B', RUNELITE_DEFAULT_FILL),
+    rl(28, 47, '#57BCECB8', 'B1', RUNELITE_DEFAULT_FILL),
+    rl(41, 47, '#57BCECB8', 'B', RUNELITE_DEFAULT_FILL),
+    rl(28, 38, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 39, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 40, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 37, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 35, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(28, 34, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 39, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 36, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+    rl(34, 34, '#57BCECB8', undefined, RUNELITE_DEFAULT_FILL),
+  ],
+};
+
+/**
+ * "Doom (Double Park)" from RuneMarkers (MIT, attributed in scripts/vendoredNotices.ts), which credits Real Mango's
+ * guide (the `link` video). Tiles, labels and colors as published at
+ * https://github.com/jamiegyoung/runemarkers/blob/a28088087d1bae5e0600ff1473d2e2d836a0824c/entities/doom%20(double%20park).json
+ */
+const DOOM_DOUBLE_PARK: TilePackPreset = {
+  id: 'doom_double_park',
+  name: 'Double Park',
+  description: "Real Mango's deep delve method: two parked rocks, with the lure and wait tiles labeled (RuneMarkers)",
+  encounterKind: 'doom',
+  link: 'https://www.youtube.com/watch?v=ULu5XC2weus',
+  markers: [
+    rl(41, 37, '#FFED1A1A', 'x'),
+    rl(29, 34, '#27A3A29C'),
+    rl(29, 32, '#27A3A29C'),
+    rl(29, 36, '#27A3A29C'),
+    rl(29, 38, '#27A3A29C'),
+    rl(29, 42, '#27A3A29C'),
+    rl(29, 44, '#27A3A29C'),
+    rl(37, 35, '#FFED1A1A'),
+    rl(37, 39, '#FFED1A1A'),
+    rl(32, 31, '#27A3A29C'),
+    rl(34, 31, '#27A3A29C'),
+    rl(36, 31, '#27A3A29C'),
+    rl(40, 31, '#27A3A29C'),
+    rl(37, 37, '#FFED1A1A'),
+    rl(25, 43, '#FF000000'),
+    rl(41, 27, '#FF000000'),
+    rl(35, 36, '#4CA3A29C'),
+    rl(35, 38, '#4CA3A29C'),
+    rl(35, 40, '#4CA3A29C'),
+    rl(34, 41, '#4CA3A29C'),
+    rl(32, 41, '#4CA3A29C'),
+    rl(29, 48, '#4CA3A29C'),
+    rl(29, 46, '#27A3A29C', 'lure'),
+    rl(38, 31, '#27A3A29C', 'lure'),
+    rl(29, 47, '#4CA3A29C', '7 lure'),
+    rl(38, 32, '#4CA3A29C', '7 lure'),
+    rl(29, 40, '#27A3A29C'),
+    rl(30, 31, '#27A3A29C'),
+    rl(24, 31, '#27A3A29C'),
+    rl(26, 31, '#27A3A29C'),
+    rl(29, 26, '#27A3A29C'),
+    rl(29, 28, '#27A3A29C'),
+    rl(38, 40, '#FF000000', 's'),
+    rl(41, 43, '#FFA3A29C', 'x'),
+    rl(41, 44, '#FF000000', '7'),
+    rl(35, 46, '#FF000000', 'w'),
+    rl(35, 47, '#FFA3A29C', '7 w'),
+  ],
+};
+
 const PRESETS_BY_ENCOUNTER = new Map<string, TilePackPreset[]>();
 
 function registerPresets(presets: TilePackPreset[]): void {
@@ -949,6 +1235,9 @@ registerPresets([DUKE_TILES]);
 registerPresets([LEVIATHAN_TILES]);
 registerPresets(COLOSSEUM_PRESETS);
 registerPresets(OLM_PRESETS);
+registerPresets([BANDOS_ALTAR_DOOR_MIDDLE_ROW, BANDOS_ALTAR_DOOR]);
+registerPresets([VERZIK_TILES]);
+registerPresets([DOOM_DEEP_DELVE, DOOM_DOUBLE_PARK]);
 
 /**
  * A variant kind answers with its parent's packs: Yama's contracts are the same arena and the

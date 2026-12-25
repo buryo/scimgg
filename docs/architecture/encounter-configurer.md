@@ -17,10 +17,9 @@ tier changes. Off removes a modifier from the overview; all-off shows an explici
 `EncounterSetupSelection` renders metadata-backed variants and modifier tiers. Contract terms,
 reward, availability and Beta status are authored metadata. `StartingHitpointsField` is
 conditional on a variant declaring starting HP, and uses Bloodied's own defaults and clamps.
-Only Yama base offers Practice As. Train (Tutorial Mode) is offered for a kind that has a training
-Tech of its own (`hasTrainingForEncounter`). Forfeit offers Infinite Stamina. Sol defaults
-to Blasphemy III. Zuk is wave 69 of the `inferno` encounter; the `zuk` alias kind
-enters that wave.
+Only Yama base offers Practice As. Learn (Tutorial Mode, shown as Lesson setup) is offered for a kind that has a training
+Tech of its own (`hasTrainingForEncounter`). Sol defaults to Blasphemy III. Zuk is wave 69 of the `inferno`
+encounter; the `zuk` alias kind enters that wave.
 
 An edited loadout that matches no named set does not hold the fight. The edit is already this
 encounter's loadout: it travels `applyLoadout` to App's `setEncounterLoadout`, and
@@ -92,7 +91,8 @@ leave either. Opened there from the picker it keeps Start Encounter. Replays dis
   (`mechanicsConfigPerEncounter`), modifiers (`modifiersPerEncounter`) and starting hitpoints
   (`startingHpPerEncounter`), resolved as defaults -> variant's saved entry -> account toggles
   (`__player__`). Opening or closing a surface never resets anything. Practice aids (Infinite
-  Health, Infinite Prayer, Infinite Special Attack, Auto-Prepot) are remembered like any other choice.
+  Health, Infinite Prayer, Infinite Special Attack, Infinite Run Energy, Auto-Prepot) are remembered
+  like any other choice.
 - **Edits save at once** from the configurer, desktop and mobile Practice and the Inferno layout
   workbench.
 - **Modifiers** are saved per encounter kind as the whole selection: `{}` is "every modifier off",
@@ -141,9 +141,9 @@ leave either. Opened there from the picker it keeps Start Encounter. Replays dis
   is also the Inferno's default start, which Reset to defaults returns to; the statue still writes
   it, so a saved other wave gives way. The Colosseum's former `/sol-heredit` link
   (`resolveLegacySlugEntry`) saves `colosseumStartWave: '12'` over its saved setup the same way.
-- **Tutorial Mode** (Train) runs in a tutorial setup that is never saved: the encounter's defaults,
+- **Tutorial Mode** (Learn; the learner sees Lesson setup) runs in a tutorial setup that is never saved: the encounter's defaults,
   the account unlocks and forced Infinite Health, played in the saved loadout. Practice edits during
-  it stay in the setup; Restart keeps it. Leaving Tutorial Mode (Exit, an ordinary Enter or Start,
+  it stay in the setup; Restart keeps it. Leaving Tutorial Mode (Exit lesson setup, an ordinary Enter or Start,
   the lobby) returns the scene to the saved setup, so nothing is written on entry or restored on
   exit.
 - **The engine** is built from the resolved setup synchronously, and the mechanics sync in
@@ -190,7 +190,7 @@ per-item interaction targets. The full editor reserves tier-description height f
 does not reserve an inactive overview's height once a tier is selected.
 The footer says Close in setup and dismisses the configurer without rollback. The compact loadout
 editor names its task in the subhead and has one Return to setup action in its footer, alongside direct
-Start. Train stays on setup rather than competing with editing. The header close mark always dismisses the whole
+Start. Learn stays on setup rather than competing with editing. The header close mark always dismisses the whole
 configurer. None of these navigation actions unmounts the loadout owner within the open panel.
 
 In the compact editor, equipment and inventory columns wrap at their combined intrinsic minimum
@@ -470,6 +470,13 @@ Layout actions, which therefore always offer the same restart as its session bar
 Stage changes also refresh the desktop section-navigation stops. This stage-dependent Zuk group
 placement applies to Practice only; the preparation rail keeps all deferred Zuk controls.
 
+## Stepped choices
+
+`MechanicsToggleInfo.choiceSlider` presents an ordered `choices` list as a slider with a visible
+value and single-step buttons. The slider moves by index, but selection, saving and reset use
+the same strings as segmented choices. Its fallback matches the encounter's default if a saved
+value is invalid.
+
 ## Named toggle sections
 
 A `MechanicsToggleInfo` may name a `section`: controls that belong to one part of the fight rather
@@ -480,5 +487,7 @@ the Mechanics seam and a section head; Practice lists it inside Options in the s
 own section-nav stop, and names it in the Options summary unless the encounter contribution supplies
 the combined summary. A deferral every
 member shares (`appliesLater`, "From wave 69") is stated once at the head and omitted from the rows;
-it clears when it no longer applies. The rail keeps that stable placement; Practice may filter a
+it clears when it no longer applies. A setup choice the run opened with can defer the same way: the
+Wardens' controls read "On restart" while the saved value differs from the run's (`encounterSnapshot`),
+and so never in the setup screen. The rail keeps that stable placement; Practice may filter a
 section's members by their encounter-authored current-stage visibility.

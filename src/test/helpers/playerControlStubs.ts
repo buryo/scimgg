@@ -4,9 +4,12 @@ type PlayerControlOps = Pick<
   EncounterContext,
   | 'teleportPlayer'
   | 'forceMovePlayer'
+  | 'walkPlayerTo'
+  | 'drainPlayerPrayer'
   | 'lockPlayerActionsUntil'
   | 'bindPlayerMovementUntil'
   | 'releasePlayerMovementBind'
+  | 'replacePlayerInventoryItem'
 >;
 
 function unexpected(name: keyof PlayerControlOps): never {
@@ -23,8 +26,11 @@ export function createUnusedPlayerControlOps(): PlayerControlOps {
   return {
     teleportPlayer: () => unexpected('teleportPlayer'),
     forceMovePlayer: () => unexpected('forceMovePlayer'),
+    walkPlayerTo: () => unexpected('walkPlayerTo'),
+    drainPlayerPrayer: () => unexpected('drainPlayerPrayer'),
     lockPlayerActionsUntil: () => unexpected('lockPlayerActionsUntil'),
     bindPlayerMovementUntil: () => unexpected('bindPlayerMovementUntil'),
     releasePlayerMovementBind: () => unexpected('releasePlayerMovementBind'),
+    replacePlayerInventoryItem: () => unexpected('replacePlayerInventoryItem'),
   };
 }

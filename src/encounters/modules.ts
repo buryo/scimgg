@@ -17,19 +17,41 @@
  * manifest entries those tests demand, not a hand-walk of four registries.
  */
 import { z } from 'zod';
+import type { EncounterCommand } from '../core/encounters/commands';
 import type { EncounterDescriptor } from '../core/encounters/encounterFactory';
 import type { Encounter, EncounterControls, MechanicsToggleInfo } from '../core/encounters/types';
 import { COLOSSEUM_DEFAULT_PRESETS } from '../data/playerPresets';
 import type { MechanicsConfig } from '../types/simulation';
-import { DUKE_KIND, LEGACY_DUKE_KIND, LEVIATHAN_KIND, VARDORVIS_KIND } from './catalog';
+import { BandosEncounter, parseBandosOptions } from './bandos/BandosEncounter';
+import {
+  BANDOS_COLLISION_SEED,
+  BANDOS_LOC_INTERACTIONS,
+  BANDOS_MAP_LEVEL,
+  BANDOS_MAP_SQUARE,
+  BANDOS_PLAYER_START,
+} from './bandos/constants';
+import { buildBandosControls } from './bandos/controls';
+import {
+  BANDOS_KIND,
+  DOOM_KIND,
+  DUKE_KIND,
+  LEGACY_DUKE_KIND,
+  LEVIATHAN_KIND,
+  VARDORVIS_KIND,
+  WARDENS_KIND,
+} from './catalog';
 import { colosseumDefaultModifiers } from './colosseum/modifiers/defaults';
 import { SOL_WAVE } from './colosseum/waves/waveTable';
+import { doomArrivalTile } from './doom/arena';
+import { DOOM_MAP_SQUARE } from './doom/constants';
+import { buildDoomControls, DOOM_DESCRIPTION } from './doom/controls';
+import { DoomEncounter } from './doom/DoomEncounter';
 import { START_TILE as DUKE_START } from './duke/arena';
 import { DUKE_MAP_SQUARE } from './duke/constants';
 import { DUKE_CONTROLS } from './duke/controls';
 import { DukeEncounter } from './duke/DukeEncounter';
-import { OLM_MAP_SQUARE, OLM_PLAYER_START } from './greatOlm/constants';
-import { buildGreatOlmControls } from './greatOlm/controls';
+import { OLM_LOC_INTERACTIONS, OLM_MAP_SQUARE, OLM_PLAYER_START } from './greatOlm/constants';
+import { buildGreatOlmControls, greatOlmOpensAtBarrier } from './greatOlm/controls';
 import { GreatOlmEncounter } from './greatOlm/GreatOlmEncounter';
 import { INFERNO_LANDING_TILE, INFERNO_MAP_SQUARE, INFERNO_MAP_SQUARE_OFFSETS, ZUK_WAVE } from './inferno/constants';
 import { buildInfernoControls, INFERNO_START_WAVE_KEY, resolveInfernoRunSetup } from './inferno/controls';
@@ -39,7 +61,7 @@ import { START_TILE as LEVIATHAN_START } from './leviathan/arena';
 import { LEVIATHAN_MAP_SQUARE } from './leviathan/constants';
 import { LEVIATHAN_CONTROLS } from './leviathan/controls';
 import { LeviathanEncounter } from './leviathan/LeviathanEncounter';
-import { LobbyEncounter } from './lobby/LobbyEncounter';
+import { LOBBY_ARRIVAL_TILE, LobbyEncounter } from './lobby/LobbyEncounter';
 import { LEGACY_SLUG_TO_KIND } from './slugs';
 import { SOL_MAP_SQUARE, SOL_PLAYER_START } from './solHeredit/constants';
 import {
@@ -55,6 +77,17 @@ import { BESIDE_BOSS_TILE as VARDORVIS_START } from './vardorvis/arena';
 import { VARDORVIS_MAP_SQUARE } from './vardorvis/constants';
 import { VARDORVIS_CONTROLS } from './vardorvis/controls';
 import { VardorvisEncounter } from './vardorvis/VardorvisEncounter';
+import { VERZIK_MAP_SQUARE, VERZIK_PLAYER_START } from './verzik/constants';
+import {
+  readVerzikStart,
+  VERZIK_CONTROLS,
+  VERZIK_START_KEY,
+  VerzikEncounter,
+  verzikOpeningLabel,
+} from './verzik/VerzikEncounter';
+import { WARDENS_MAP_LEVEL, WARDENS_MAP_SQUARE, WARDENS_PLAYER_START } from './wardens/constants';
+import { WARDENS_CONTROLS, wardensOpeningLabel } from './wardens/controls';
+import { WardensEncounter } from './wardens/WardensEncounter';
 import {
   BLOODIED_BLOWS_CONFIG,
   DIVINE_SEVERANCE_CONFIG,
@@ -91,7 +124,7 @@ export interface EncounterCoreModule {
   readonly enableIntro?: boolean;
   /**
    * Static control surface the UI renders without instantiating a fight. The Infinite Health,
-   * Infinite Prayer and Infinite Special Attack aids are appended by
+   * Infinite Prayer, Infinite Special Attack and Infinite Run Energy aids are appended by
    * {@link encounterControlsForKind}; listing one here again renders it twice.
    */
   readonly controls: EncounterControls;
@@ -116,10 +149,28 @@ export interface EncounterCoreModule {
    * Whether a fresh run of this setup (an entry, Restart fight, Ctrl+R, a practice restart) counts
    * down before its first tick, where the fight-start countdown setting is on. Defaults to true. A
    * run that opens on a choice the player must make before anything happens is started by that
-   * choice, so it opts out. Restored boundaries (a replay takeover) count down regardless.
+   * choice, so it opts out. A scripted opening may also supply a lead-in on a same-scene restart.
+   * Restored boundaries (a replay takeover) count down regardless.
    */
-  readonly fightStartCountdown?: (mechanics: Readonly<Partial<MechanicsConfig>>) => boolean;
+  readonly fightStartCountdown?: (mechanics: Readonly<Partial<MechanicsConfig>>, start: 'entry' | 'restart') => boolean;
+  /**
+   * Whether this Practice command replaces the fight with a new opening (a phase jump), which then
+   * counts down from the tick it runs on as a fresh start does, where the fight-start countdown runs.
+   * Defaults to false: the other commands are aids within the running fight.
+   */
+  readonly practiceJumpCountdown?: (command: EncounterCommand) => boolean;
+  /**
+   * The opening a fresh run (from its setup) or a practice jump (from its command) leads into, which
+   * the arrival card shows as its subtitle and the countdown after the encounter's name, as in
+   * "Verzik Vitur · Phase 3 · Webs". Null, or absent, names none.
+   */
+  readonly openingLabel?: (opening: EncounterOpening) => string | null;
 }
+
+/** What a run opens on: a fresh run's setup, or the practice jump that replaced the fight. */
+export type EncounterOpening =
+  | { readonly mechanics: Readonly<Partial<MechanicsConfig>> }
+  | { readonly command: EncounterCommand };
 
 /**
  * Options are refused, not ignored the way Yama's factory ignores them: a recorded run whose
@@ -141,6 +192,24 @@ function createZulrahEncounter(options?: Record<string, unknown>): Encounter {
     throw new TypeError(`Encounter 'zulrah' accepts no constructor options; got: ${unsupported.join(', ')}`);
   }
   return new ZulrahEncounter();
+}
+
+/**
+ * General Graardor reads its own options (`parseBandosOptions`): the respawn lead-in, the
+ * sergeants' offset, and the fixture-only pins. Missing or invalid fields default and unknown ones
+ * are ignored, as docs/architecture/encounters.md (Determinism and run setup) asks.
+ */
+function createBandosEncounter(options?: Record<string, unknown>): Encounter {
+  return new BandosEncounter(parseBandosOptions(options));
+}
+
+/** The Doom's run setup is mechanics and its run seed an encounter seed, so options are refused, as the Inferno's are. */
+function createDoomEncounter(options?: Record<string, unknown>): Encounter {
+  const unsupported = Object.keys(options ?? {});
+  if (unsupported.length > 0) {
+    throw new TypeError(`Encounter 'doom' accepts no constructor options; got: ${unsupported.join(', ')}`);
+  }
+  return new DoomEncounter();
 }
 
 function createGreatOlmEncounter(options?: Record<string, unknown>): Encounter {
@@ -180,7 +249,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: 'yama_p3',
       displayName: 'Yama - Phase 3',
-      description: 'The Yama boss encounter',
+      description: 'Fight Yama in Phase 3, with or without a contract.',
       mapSquare: { x: 23, y: 157 },
       playerStart: [31, 37],
       loadsMapLocs: true,
@@ -218,7 +287,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
       displayName: 'Lobby',
       description: 'Prifddinas lobby area',
       mapSquare: { x: 25, y: 73 },
-      playerStart: [31, 25],
+      playerStart: [...LOBBY_ARRIVAL_TILE],
       collision: { mode: 'custom' },
     },
     controls: {
@@ -233,8 +302,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: 'sol_heredit',
       displayName: 'Fortis Colosseum',
-      description:
-        'Start from any wave. Each cleared wave offers a choice of modifier and leads into the next, through to Sol Heredit at wave 12.',
+      description: 'Start on any wave and choose modifiers as you go, or face Sol Heredit on wave 12.',
       mapSquare: SOL_MAP_SQUARE,
       playerStart: [...SOL_PLAYER_START],
       modifiers: SOL_HEREDIT_MODIFIERS,
@@ -272,8 +340,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: 'inferno',
       displayName: 'The Inferno',
-      description:
-        'Start from any wave. Each cleared wave leads straight into the next, through to TzKal-Zuk at wave 69.',
+      description: 'Start on any wave and fight your way to TzKal-Zuk, or go straight to wave 69.',
       mapSquare: INFERNO_MAP_SQUARE,
       mapSquareOffsets: INFERNO_MAP_SQUARE_OFFSETS,
       playerStart: [...INFERNO_LANDING_TILE],
@@ -308,7 +375,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: DUKE_KIND,
       displayName: 'Duke Sucellus',
-      description: 'Face Duke Sucellus in Awakened mode from the opening or start at a later phase.',
+      description: 'Fight Awakened Duke Sucellus from the start, or skip to vents, bile, orbs or enrage.',
       mapSquare: DUKE_MAP_SQUARE,
       playerStart: [...DUKE_START],
       loadsMapLocs: true,
@@ -331,7 +398,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: 'zulrah',
       displayName: 'Zulrah',
-      description: 'Zulrah at Zul-Andra: all four rotations, with its ranged, magic, jad and tail phases.',
+      description: "Choose one of Zulrah's four rotations to repeat, or leave it on Random.",
       mapSquare: ZULRAH_MAP_SQUARE,
       mapSquareOffsets: ZULRAH_MAP_SQUARE_OFFSETS,
       playerStart: [...ZULRAH_PLAYER_START],
@@ -354,7 +421,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: LEVIATHAN_KIND,
       displayName: 'The Leviathan',
-      description: 'Face the Leviathan in Awakened mode from the opening or start at its enrage.',
+      description: 'Fight the Awakened Leviathan from the start or jump straight to the tornado or enrage.',
       mapSquare: LEVIATHAN_MAP_SQUARE,
       playerStart: [...LEVIATHAN_START],
       loadsMapLocs: true,
@@ -376,7 +443,7 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: VARDORVIS_KIND,
       displayName: 'Vardorvis',
-      description: 'Face Vardorvis in Awakened mode from the opening or start at a later phase.',
+      description: 'Fight Awakened Vardorvis from the start, or skip to heads, paired heads or enrage.',
       mapSquare: VARDORVIS_MAP_SQUARE,
       playerStart: [...VARDORVIS_START],
       loadsMapLocs: true,
@@ -398,18 +465,20 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
     descriptor: {
       kind: 'great_olm',
       displayName: 'Great Olm',
-      description: 'Solo the Great Olm in the Chambers of Xeric across all phases.',
+      description: 'Solo the Great Olm. Start on any phase and choose which wall Olm rises from.',
       credits: {
         authors: [
           { name: 'Gorzoid', github: 'Gorzoid' },
           { name: 'Mango', github: 'Mangodrink' },
         ],
+        thanks: [{ name: 'jerm' }, { name: 'Crecket', github: 'Crecket' }, { name: 'Ashey' }],
       },
       mapSquare: OLM_MAP_SQUARE,
       playerStart: [...OLM_PLAYER_START],
       loadsMapLocs: true,
       isWorkInProgress: true,
       collision: { mode: 'custom' },
+      locInteractions: OLM_LOC_INTERACTIONS,
       victory: {
         eyebrow: 'Triumphant',
         title: 'VICTORY',
@@ -418,6 +487,114 @@ export const ENCOUNTER_CORE_MODULES: readonly EncounterCoreModule[] = [
       },
     },
     controls: buildGreatOlmControls(),
+    // P1 opens safely outside the Mystical Barrier until the player clicks Quick-pass; direct
+    // in-room starts (P2/P3/Head and Start 4:1) keep the fight-start countdown.
+    fightStartCountdown: (mechanics) => !greatOlmOpensAtBarrier(mechanics),
+  },
+  {
+    kind: BANDOS_KIND,
+    factory: createBandosEncounter,
+    descriptor: {
+      kind: BANDOS_KIND,
+      displayName: 'General Graardor',
+      description: 'Solo General Graardor with or without his three sergeants. Choose where he spawns.',
+      mapSquare: BANDOS_MAP_SQUARE,
+      mapLevel: BANDOS_MAP_LEVEL,
+      playerStart: [...BANDOS_PLAYER_START],
+      loadsMapLocs: true,
+      isWorkInProgress: true,
+      collision: { mode: 'auto', seed: [...BANDOS_COLLISION_SEED] },
+      credits: { authors: [{ name: 'Mango', github: 'Mangodrink' }] },
+      locInteractions: BANDOS_LOC_INTERACTIONS,
+      victory: {
+        eyebrow: 'Triumphant',
+        title: 'VICTORY',
+        narrative: 'GENERAL GRAARDOR DEFEATED',
+        accent: 'gold',
+      },
+    },
+    controls: buildBandosControls(),
+  },
+  {
+    kind: 'verzik',
+    factory: () => new VerzikEncounter(),
+    descriptor: {
+      kind: 'verzik',
+      displayName: 'Verzik Vitur',
+      description: 'Fight Verzik in solo Normal Mode from Phase 2, Phase 3, webs, or enrage.',
+      mapSquare: VERZIK_MAP_SQUARE,
+      playerStart: [...VERZIK_PLAYER_START],
+      loadsMapLocs: true,
+      collision: { mode: 'auto', seed: [...VERZIK_PLAYER_START] },
+      isWorkInProgress: true,
+      credits: { authors: [{ name: 'drgardner43', github: 'drgardner43' }] },
+      victory: {
+        eyebrow: 'Triumphant',
+        title: 'VICTORY',
+        narrative: 'VERZIK VITUR DEFEATED',
+        accent: 'gold',
+      },
+    },
+    controls: VERZIK_CONTROLS,
+    // On a same-scene retry, the throne departure already gives the player time to prepare.
+    fightStartCountdown: (mechanics, start) =>
+      start === 'entry' || readVerzikStart(mechanics[VERZIK_START_KEY]) !== 'phase-two-entry',
+    practiceJumpCountdown: (command) => command.encounter === 'verzik' && command.type === 'jump-to-phase',
+    openingLabel: (opening) =>
+      'command' in opening
+        ? opening.command.encounter === 'verzik'
+          ? verzikOpeningLabel(opening.command.phase)
+          : null
+        : verzikOpeningLabel(readVerzikStart(opening.mechanics[VERZIK_START_KEY])),
+  },
+  {
+    kind: WARDENS_KIND,
+    factory: () => new WardensEncounter(),
+    descriptor: {
+      kind: WARDENS_KIND,
+      displayName: "Tumeken's Warden",
+      description: "Practice the Warden's enrage with 1–9 rows left. Choose your raid level and invocations.",
+      mapSquare: WARDENS_MAP_SQUARE,
+      mapLevel: WARDENS_MAP_LEVEL,
+      playerStart: [...WARDENS_PLAYER_START],
+      loadsMapLocs: true,
+      isWorkInProgress: true,
+      // The floor collapses, and the generic bake cannot see it (`wardensArena`).
+      collision: { mode: 'custom' },
+      victory: {
+        eyebrow: 'Triumphant',
+        title: 'VICTORY',
+        narrative: "TUMEKEN'S WARDEN DEFEATED",
+        accent: 'gold',
+      },
+    },
+    controls: WARDENS_CONTROLS,
+    // Every start opens on a quiet moment of its own, so a retry goes straight back in.
+    fightStartCountdown: (_mechanics, start) => start === 'entry',
+    openingLabel: (opening) => ('command' in opening ? null : wardensOpeningLabel(opening.mechanics)),
+  },
+  {
+    kind: DOOM_KIND,
+    factory: createDoomEncounter,
+    descriptor: {
+      kind: DOOM_KIND,
+      displayName: 'Doom of Mokhaiotl',
+      description: DOOM_DESCRIPTION,
+      mapSquare: DOOM_MAP_SQUARE,
+      playerStart: doomArrivalTile(),
+      loadsMapLocs: true,
+      isWorkInProgress: true,
+      collision: { mode: 'auto', seed: doomArrivalTile() },
+      credits: { authors: [{ name: 'Mango', github: 'Mangodrink' }] },
+      victory: {
+        eyebrow: 'Triumphant',
+        title: 'VICTORY',
+        // The game's own end screen reads "Level 8 Complete!" (recordings).
+        narrative: 'LEVEL 8 COMPLETE',
+        accent: 'gold',
+      },
+    },
+    controls: buildDoomControls(),
   },
 ];
 
@@ -448,6 +625,11 @@ const INFINITE_SPECIAL_ATTACK_TOGGLE: MechanicsToggleInfo = {
   label: 'Infinite Special Attack',
   group: 'aid',
 };
+const INFINITE_RUN_ENERGY_TOGGLE: MechanicsToggleInfo = {
+  key: 'infiniteStamina',
+  label: 'Infinite Run Energy',
+  group: 'aid',
+};
 
 const CONTROLS_BY_KIND: ReadonlyMap<string, EncounterControls> = new Map(
   ENCOUNTER_CORE_MODULES.flatMap((module) =>
@@ -462,6 +644,7 @@ const CONTROLS_BY_KIND: ReadonlyMap<string, EncounterControls> = new Map(
             INFINITE_HEALTH_TOGGLE,
             INFINITE_PRAYER_TOGGLE,
             INFINITE_SPECIAL_ATTACK_TOGGLE,
+            INFINITE_RUN_ENERGY_TOGGLE,
           ],
         },
       ] as const;
@@ -491,8 +674,22 @@ export function encounterOffersCountdownMovement(kind: string, mechanics: Readon
 }
 
 /** Whether a fresh `kind` run with `mechanics` counts down before it starts (see `fightStartCountdown`). */
-export function encounterCountsDownFightStart(kind: string, mechanics: Readonly<Partial<MechanicsConfig>>): boolean {
-  return encounterModuleForKind(kind)?.fightStartCountdown?.(mechanics) ?? true;
+export function encounterCountsDownFightStart(
+  kind: string,
+  mechanics: Readonly<Partial<MechanicsConfig>>,
+  start: 'entry' | 'restart' = 'entry',
+): boolean {
+  return encounterModuleForKind(kind)?.fightStartCountdown?.(mechanics, start) ?? true;
+}
+
+/** The opening a `kind` run leads into, or null (see `openingLabel`). */
+export function encounterOpeningLabel(kind: string, opening: EncounterOpening): string | null {
+  return encounterModuleForKind(kind)?.openingLabel?.(opening) ?? null;
+}
+
+/** Whether `command` in a `kind` run is a practice jump that counts down (see `practiceJumpCountdown`). */
+export function encounterCountsDownPracticeJump(kind: string, command: EncounterCommand): boolean {
+  return encounterModuleForKind(kind)?.practiceJumpCountdown?.(command) === true;
 }
 
 /**

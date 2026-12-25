@@ -1,208 +1,177 @@
-import {
-  COLOR_ACCENT_DARK,
-  COLOR_ACCENT_STONE,
-  COLOR_BASE_STONE,
-  COLOR_DARK_STONE,
-  COLOR_DECO_STONE,
-  COLOR_DROP_DARK,
-  COLOR_EDGE_STONE,
-  COLOR_GROUT,
-  COLOR_LIGHT_STONE,
-  COLOR_MAGIC_TEAL,
-  darken,
-  jitterLuminance,
-} from './lobbyColorUtils';
-import type { EmbeddedMeshCommand } from './lobbyConstants';
-import { ARENA_CENTER_X, ARENA_CENTER_Y, faceLuminanceShift, hash } from './lobbyConstants';
+import { LOBBY_FLOOR_RADIUS } from '../../../encounters/lobby/metadata';
+import { packHsl } from '../../../rs/util/ColorUtil';
+import { ARENA_FLOOR_ALPHA } from '../lobbyEffectConfig';
+import { ARENA_CENTER_X, ARENA_CENTER_Y, type EmbeddedMeshCommand, hash } from './lobbyConstants';
 import { createLobbyMeshBuilder } from './lobbyMeshBuilder';
 
-function getZone(r: number, theta: number): { zOffset: number; color: number } {
-  let t = theta;
-  if (t < 0) t += Math.PI * 2;
+type Mesh = ReturnType<typeof createLobbyMeshBuilder>;
+type GlassWeight = (dx: number, dy: number) => number;
 
-  if (r <= 9.4) return { zOffset: 0, color: COLOR_BASE_STONE };
-  if (r <= 13.2) {
-    const sector = Math.floor((t + Math.PI / 24) / (Math.PI / 24));
-    const ring = Math.floor((r - 9.4) / 0.45);
-    const checker = (sector + ring) % 2 === 0;
-    const highlight = sector % 3 === 0 && ring % 3 === 0;
-    if (highlight) {
-      const highlightVar = (sector + ring) % 2;
-      return { zOffset: 0.01, color: highlightVar === 0 ? COLOR_ACCENT_STONE : COLOR_ACCENT_DARK };
-    }
-    return {
-      zOffset: checker ? 0.006 : -0.004,
-      color: checker ? COLOR_DECO_STONE : COLOR_BASE_STONE,
-    };
-  }
-  if (r <= 13.9) return { zOffset: -0.01, color: COLOR_BASE_STONE };
-  if (r <= 14.6) return { zOffset: -0.03, color: COLOR_DARK_STONE };
-  if (r <= 15.2) return { zOffset: 0.02, color: COLOR_EDGE_STONE };
-  if (r <= 16.2) {
-    const angleMod = t % (Math.PI / 8);
-    const distToKeystone = Math.min(angleMod, Math.PI / 8 - angleMod);
-    if (distToKeystone < 0.06) {
-      return { zOffset: 0.06, color: COLOR_LIGHT_STONE };
-    }
-    const patternCoord = t / 0.04;
-    const patternMod = patternCoord % 4;
-    const isWide = patternMod < 2;
-    const blockId = Math.floor(patternCoord / 4) * 2 + (isWide ? 0 : 1);
-    const lumVar = (hash(blockId, 0) % 9) - 4;
-    const crenellation = isWide ? 0.04 : 0.01;
-    const colorChoice = hash(blockId, 1) % 5;
-    if (colorChoice < 2) {
-      return { zOffset: crenellation, color: jitterLuminance(COLOR_ACCENT_STONE, lumVar) };
-    }
-    if (colorChoice < 3) {
-      return { zOffset: crenellation, color: jitterLuminance(COLOR_ACCENT_DARK, lumVar) };
-    }
-    return { zOffset: crenellation, color: jitterLuminance(COLOR_EDGE_STONE, lumVar) };
-  }
-  return { zOffset: -0.58, color: COLOR_DROP_DARK };
+const corners = [
+  [-1, -1],
+  [1, -1],
+  [1, 1],
+  [-1, 1],
+];
+
+/** Where the glass is warmest: the open middle of the plaza, between arrival and the statues. */
+const HEARTH = { x: ARENA_CENTER_X, y: ARENA_CENTER_Y + 8 } as const;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
 }
 
-function addFlatQuad(
-  mesh: ReturnType<typeof createLobbyMeshBuilder>,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
+/** The glass warms toward the middle of the plaza, once for all, whichever statue is looked at. */
+function warmth(dx: number, dy: number): number {
+  const x = ARENA_CENTER_X + dx - HEARTH.x;
+  const y = ARENA_CENTER_Y + dy - HEARTH.y;
+  return Math.exp(-((x / 4.2) ** 2) - (y / 3.4) ** 2);
+}
+
+/**
+ * How much of the glass shows here, 0 to 1. Full across the approach and the gallery, then receding:
+ * into the dark foreground beneath the camera, and toward the rim behind the statues, where the open sky
+ * and its light show through.
+ */
+function presence(dx: number, dy: number): number {
+  const near = 0.22 + 0.78 * smoothstep(-7, 5, dy);
+  const far = 1 - 0.55 * smoothstep(11, LOBBY_FLOOR_RADIUS, dy);
+  const rim = 1 - 0.4 * smoothstep(LOBBY_FLOOR_RADIUS - 6, LOBBY_FLOOR_RADIUS, Math.abs(dx));
+  return near * far * rim;
+}
+
+/** Keep the glass smoky. Its color comes from the pools above it, not a baked-in red lamp. */
+function glassColor(warm: number, lightness: number): number {
+  return packHsl(248, 64, Math.min(120, lightness + 36 * warm));
+}
+
+/**
+ * Let one corner catch the sky. Only the plaza needs depth on every pane.
+ * Returns the first of the four face vertices, counterclockwise from southwest.
+ */
+export function addGlassPane(
+  mesh: Mesh,
+  dx: number,
+  dy: number,
   z: number,
-  color: number,
-): void {
-  mesh.addQuad(
-    { x: x1, y: y1, z, nx: 0, ny: 0, nz: 1, color },
-    { x: x2, y: y1, z, nx: 0, ny: 0, nz: 1, color },
-    { x: x2, y: y2, z, nx: 0, ny: 0, nz: 1, color },
-    { x: x1, y: y2, z, nx: 0, ny: 0, nz: 1, color },
-  );
+  strength: GlassWeight,
+  depth = 0,
+  edgeFade = 1,
+): number {
+  const x = ARENA_CENTER_X + dx;
+  const y = ARENA_CENTER_Y + dy;
+  const seed = hash(dx, dy + LOBBY_FLOOR_RADIUS);
+  const litSide = seed & 1 ? 1 : -1;
+  const litEnd = seed & 2 ? 1 : -1;
+  const tone = 0.55 + (0.45 * ((seed >>> 8) % 101)) / 100;
+  const alpha = (u: number, v: number) =>
+    ARENA_FLOOR_ALPHA * 0.36 * tone * edgeFade * strength(dx + u * 0.5, dy + v * 0.5);
+  const color = (u: number, v: number, lift: number) =>
+    glassColor(warmth(dx + u * 0.5, dy + v * 0.5), 22 + (seed % 22) + lift);
+  if (depth) {
+    const side = packHsl(252, 64, 10);
+    const walls = mesh.vIdx();
+    for (const [i, [u, v]] of corners.entries()) {
+      const lit = u === litSide && v === litEnd;
+      const a = mesh.addVertex(x + u * 0.5, y + v * 0.5, z - 0.02, 0, 0, 1, color(u, v, lit ? 30 : 0), alpha(u, v));
+      mesh.addVertex(x + u * 0.5, y + v * 0.5, z - depth, 0, 0, 1, side, alpha(u, v) * 0.28);
+      const b = walls + 2 * ((i + 1) % corners.length);
+      mesh.indices.push(a, a + 1, b + 1, a, b + 1, b);
+    }
+  }
+  const face = mesh.vIdx();
+  for (const [u, v] of corners) {
+    const lit = u === litSide && v === litEnd;
+    mesh.addVertex(x + u * 0.48, y + v * 0.48, z, 0, 0, 1, color(u, v, lit ? 46 : 8), alpha(u, v));
+  }
+  mesh.indices.push(face, face + 1, face + 2, face, face + 2, face + 3);
+  return face;
 }
 
-function addQuadVerticalX(
-  mesh: ReturnType<typeof createLobbyMeshBuilder>,
-  x1: number,
-  x2: number,
-  y: number,
-  zBottom: number,
-  zTop: number,
-  color: number,
-  facePositiveY: boolean,
-): void {
-  if (facePositiveY) {
-    mesh.addQuad(
-      { x: x2, y, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-      { x: x1, y, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-      { x: x1, y, z: zTop, nx: 0, ny: 0, nz: 1, color },
-      { x: x2, y, z: zTop, nx: 0, ny: 0, nz: 1, color },
-    );
-    return;
-  }
+// Half-widths in tiles of the solid line and its feather. A line running across the view lies
+// foreshortened, so it is drawn wider in depth to read at the same weight as one running into it.
+const ACROSS = { half: 0.012, feather: 0.026 };
+const INTO = { half: 0.005, feather: 0.01 };
 
-  mesh.addQuad(
-    { x: x1, y, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-    { x: x2, y, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-    { x: x2, y, z: zTop, nx: 0, ny: 0, nz: 1, color },
-    { x: x1, y, z: zTop, nx: 0, ny: 0, nz: 1, color },
-  );
+/**
+ * One line of the grid between panes, `fixed` tiles from the center on one axis, running along the
+ * other from `from` to `to`. Its weight follows the glass it divides and breaks up pane by pane, like
+ * light catching uneven bevels.
+ */
+export function addGridLine(
+  mesh: Mesh,
+  axis: 'x' | 'y',
+  fixed: number,
+  from: number,
+  to: number,
+  z: number,
+  strength: GlassWeight,
+): void {
+  const { half, feather } = axis === 'y' ? ACROSS : INTO;
+  const first = mesh.vIdx();
+  const length = Math.abs(to - from);
+  const step = Math.sign(to - from);
+  for (let i = 0; i <= length; i++) {
+    const t = from + i * step;
+    const [dx, dy] = axis === 'y' ? [t, fixed] : [fixed, t];
+    const warm = warmth(dx, dy);
+    const glint = 0.62 + (0.38 * ((hash(dx * 7 + 3, dy * 5 + (axis === 'y' ? 11 : 0)) >>> 4) % 101)) / 100;
+    const ends = Math.min(1, i / 1.5, (length - i) / 1.5);
+    const alpha = ARENA_FLOOR_ALPHA * strength(dx, dy) * (0.32 + 0.68 * warm) * glint * ends;
+    const color = warm > 0.3 ? packHsl(12, 96, 88 + 60 * warm) : packHsl(252, 64, 92 + 60 * warm);
+    for (const [offset, weight] of [
+      [-half - feather, 0],
+      [-half, 1],
+      [half, 1],
+      [half + feather, 0],
+    ] as const) {
+      const [ox, oy] = axis === 'y' ? [0, offset] : [offset, 0];
+      mesh.addVertex(ARENA_CENTER_X + dx + ox, ARENA_CENTER_Y + dy + oy, z, 0, 0, 1, color, alpha * weight);
+    }
+    if (!i) continue;
+    const row = first + i * 4;
+    for (let k = 0; k < 3; k++) {
+      const a = row - 4 + k;
+      mesh.indices.push(a, a + 1, row + k + 1, a, row + k + 1, row + k);
+    }
+  }
 }
 
-function addQuadVerticalY(
-  mesh: ReturnType<typeof createLobbyMeshBuilder>,
-  x: number,
-  y1: number,
-  y2: number,
-  zBottom: number,
-  zTop: number,
-  color: number,
-  facePositiveX: boolean,
-): void {
-  if (facePositiveX) {
-    mesh.addQuad(
-      { x, y: y1, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-      { x, y: y2, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-      { x, y: y2, z: zTop, nx: 0, ny: 0, nz: 1, color },
-      { x, y: y1, z: zTop, nx: 0, ny: 0, nz: 1, color },
-    );
-    return;
-  }
-
-  mesh.addQuad(
-    { x, y: y2, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-    { x, y: y1, z: zBottom, nx: 0, ny: 0, nz: 1, color },
-    { x, y: y1, z: zTop, nx: 0, ny: 0, nz: 1, color },
-    { x, y: y2, z: zTop, nx: 0, ny: 0, nz: 1, color },
-  );
+/** Whether the pane centered `dx`, `dy` tiles from the center is part of the floor. */
+function isPane(dx: number, dy: number): boolean {
+  return dx * dx + dy * dy <= LOBBY_FLOOR_RADIUS ** 2;
 }
 
 export function buildArenaFloor(baseZ: number): EmbeddedMeshCommand {
-  const tileMesh = createLobbyMeshBuilder();
-
-  for (let ix = -17; ix <= 17; ix++) {
-    for (let iy = -17; iy <= 17; iy++) {
-      const r = Math.sqrt(ix * ix + iy * iy);
-      if (r > 16.5) continue;
-
-      const cx = ARENA_CENTER_X + ix;
-      const cy = ARENA_CENTER_Y + iy;
-      const theta = Math.atan2(iy, ix);
-      const zone = getZone(r, theta);
-      const tileHash = hash(ix, iy);
-      const wearZ = ((tileHash % 100) / 100) * 0.02 - 0.01;
-      const lumJitter = (tileHash % 17) - 8;
-      const topZ = baseZ + zone.zOffset + wearZ;
-      const groutZ = topZ - 0.02;
-      const color = jitterLuminance(zone.color, lumJitter);
-      const sideColor = darken(color, 16);
-
-      addFlatQuad(tileMesh, cx - 0.5, cy - 0.5, cx + 0.5, cy + 0.5, groutZ, COLOR_GROUT);
-      addQuadVerticalX(tileMesh, cx - 0.5, cx + 0.5, cy + 0.5, baseZ - 1.0, groutZ, sideColor, true);
-      addQuadVerticalX(tileMesh, cx - 0.5, cx + 0.5, cy - 0.5, baseZ - 1.0, groutZ, sideColor, false);
-      addQuadVerticalY(tileMesh, cx + 0.5, cy - 0.5, cy + 0.5, baseZ - 1.0, groutZ, sideColor, true);
-      addQuadVerticalY(tileMesh, cx - 0.5, cy - 0.5, cy + 0.5, baseZ - 1.0, groutZ, sideColor, false);
-
-      addFlatQuad(tileMesh, cx - 0.46, cy - 0.46, cx + 0.46, cy + 0.46, topZ, color);
-      addQuadVerticalX(tileMesh, cx - 0.46, cx + 0.46, cy + 0.46, groutZ, topZ, sideColor, true);
-      addQuadVerticalX(tileMesh, cx - 0.46, cx + 0.46, cy - 0.46, groutZ, topZ, sideColor, false);
-      addQuadVerticalY(tileMesh, cx + 0.46, cy - 0.46, cy + 0.46, groutZ, topZ, sideColor, true);
-      addQuadVerticalY(tileMesh, cx - 0.46, cy - 0.46, cy + 0.46, groutZ, topZ, sideColor, false);
+  const mesh = createLobbyMeshBuilder();
+  for (let dx = -LOBBY_FLOOR_RADIUS; dx <= LOBBY_FLOOR_RADIUS; dx++) {
+    for (let dy = -LOBBY_FLOOR_RADIUS; dy <= LOBBY_FLOOR_RADIUS; dy++) {
+      if (!isPane(dx, dy)) continue;
+      const edgeFade = Math.min(1, (LOBBY_FLOOR_RADIUS + 0.5 - Math.hypot(dx, dy)) / 4);
+      addGlassPane(mesh, dx, dy, baseZ, presence, 0.64, edgeFade);
     }
   }
-
-  const tiles = tileMesh.toCommand('lobby-arena-floor-tiles', 0, {
-    depth: 'read',
-    blend: 'normal',
-  });
-  tiles.perVertexAlphas = new Float32Array(tiles.positions.length / 3).fill(0.03);
-
-  return tiles;
-}
-
-export function buildBoundaryGems(baseZ: number): EmbeddedMeshCommand {
-  const mesh = createLobbyMeshBuilder();
-
-  for (let i = 0; i < 32; i++) {
-    const t = (i / 32) * Math.PI * 2;
-    const cx = ARENA_CENTER_X + Math.cos(t) * 15.75;
-    const cy = ARENA_CENTER_Y + Math.sin(t) * 15.75;
-    const dx = Math.cos(t);
-    const dy = Math.sin(t);
-    const nx = -dy;
-    const ny = dx;
-
-    const color = jitterLuminance(COLOR_MAGIC_TEAL, faceLuminanceShift(0, 0, 1));
-    mesh.addQuad(
-      { x: cx + dx * 0.12, y: cy + dy * 0.12, z: baseZ + 0.05, nx: 0, ny: 0, nz: 1, color, alpha: 0.6 },
-      { x: cx + nx * 0.12, y: cy + ny * 0.12, z: baseZ + 0.05, nx: 0, ny: 0, nz: 1, color, alpha: 0.6 },
-      { x: cx - dx * 0.12, y: cy - dy * 0.12, z: baseZ + 0.05, nx: 0, ny: 0, nz: 1, color, alpha: 0.6 },
-      { x: cx - nx * 0.12, y: cy - ny * 0.12, z: baseZ + 0.05, nx: 0, ny: 0, nz: 1, color, alpha: 0.6 },
-    );
+  // Pane centers sit on whole offsets from the center, so the lines between them lie on halves.
+  const z = baseZ + 0.002;
+  for (const axis of ['x', 'y'] as const) {
+    for (let k = -LOBBY_FLOOR_RADIUS; k <= LOBBY_FLOOR_RADIUS + 1; k++) {
+      const fixed = k - 0.5;
+      // The line runs wherever a pane lies on either side of it.
+      let from = Infinity;
+      let to = -Infinity;
+      for (let t = -LOBBY_FLOOR_RADIUS; t <= LOBBY_FLOOR_RADIUS; t++) {
+        const [before, after] = axis === 'y' ? [isPane(t, k - 1), isPane(t, k)] : [isPane(k - 1, t), isPane(k, t)];
+        if (!before && !after) continue;
+        from = Math.min(from, t - 0.5);
+        to = Math.max(to, t + 0.5);
+      }
+      if (from < to) addGridLine(mesh, axis, fixed, from, to, z, presence);
+    }
   }
-
-  return mesh.toCommand('lobby-boundary-gems', 4, {
-    depth: 'read',
-    blend: 'normal',
-    shaderId: 'scene-effects',
-    uniforms: { u_animParams: [3.0, 0.3, 0.5, 0.0] },
-  });
+  // The brightest bevel sets the floor's level exactly, so the default draw reuses these buffers.
+  let peak = 0;
+  for (const alpha of mesh.alphas) peak = Math.max(peak, alpha);
+  for (let i = 0; i < mesh.alphas.length; i++) mesh.alphas[i] *= ARENA_FLOOR_ALPHA / peak;
+  return mesh.toCommand('lobby-arena-floor-tiles', 0, { depth: 'read', blend: 'normal' });
 }

@@ -24,6 +24,7 @@ import type { AttackResourceSource } from './attackResources';
 import { advanceBurnStacks } from './burnStacks';
 import {
   calculatePrayerDamage,
+  capToCalculationHp,
   type DamageValue,
   didPrayCorrectly as didPrayCorrectlyShared,
   resolveDamage,
@@ -37,6 +38,7 @@ import {
   appliesOnAccurateHit,
   applySpecialAttackEffects,
   isStatDrainEffect,
+  lowersDefence,
 } from './player/specialAttacks/postHitEffects';
 import type { OnKillEffect, SpecialAttackEffect } from './player/specialAttacks/types';
 import { scalePlayerHitDamage } from './playerHitApplication';
@@ -82,8 +84,11 @@ type TickEventPayload<TType extends GameEvent['type']> = Omit<Extract<GameEvent,
  * `'impact'` — the prayer is read when the hit lands. Reserve this for mechanics
  * that genuinely resolve late; it lets a switch made after the attack animation
  * retroactively expose the player.
+ *
+ * `'impact-start'` — the prayer is read as the tick the hit lands on starts, before that tick's input: a
+ * click on it is too late, and a prayer that ran out on the tick before no longer counts.
  */
-export type PrayerCheckTiming = 'launch' | 'impact' | { readonly afterLaunchTicks: number };
+export type PrayerCheckTiming = 'launch' | 'impact' | 'impact-start' | { readonly afterLaunchTicks: number };
 
 /** OSRS behavior for essentially every NPC attack. */
 export const DEFAULT_PRAYER_CHECK_TIMING: PrayerCheckTiming = 'launch';
@@ -126,12 +131,19 @@ export interface AttackResolution {
   prayerReduction?: PrayerReduction;
   spellId?: string;
   /**
-   * Overrides the damage/block splat, e.g. a burn pulse. Honored ONLY on the direct
-   * `applyResolvedHit` path that burn pulses take: `resolveAttack` rebuilds its resolution from
+   * Overrides the damage/block splat on direct `applyResolvedHit` calls, including burn pulses
+   * and immediate NPC impacts. `resolveAttack` rebuilds its resolution from
    * the bridge result without copying this, and `PendingHit` has no field to carry it, so setting
    * it on an ordinary or delayed attack silently renders as a plain damage splat.
    */
   hitsplatType?: HitsplatType;
+  /**
+   * A player hit's maximum `rolledDamage`, in the same units: the highest its own damage roll could
+   * give (`FirstPartyPlayerAttackResult` hits' `maxDamage`). When the hit deals exactly that once the
+   * swing's multipliers apply, its splat is the max-hit one (`hitsplat_spawned.maxHit`). Absent on
+   * every other hit, which never shows it.
+   */
+  maxDamage?: number;
   usingSpecialAttack?: boolean;
   onKillEffect?: OnKillEffect;
   postHitEffects?: readonly SpecialAttackEffect[];
@@ -154,7 +166,8 @@ export interface AttackResolution {
    * `src/npcs/yama/wretchedStrength.ts` for why the capture requires that.
    */
   damageBonusPercent?: number;
-  damageCap?: 'target-hp' | 'none';
+  /** `impact-hp` samples at landing, before any self-damage stall that triggered Redemption that tick. */
+  damageCap?: 'target-hp' | 'none' | 'impact-hp';
   /** Presentation only: the hops a ricocheting shot flies. Their hits are separate requests. */
   ricochets?: readonly RicochetFlight[];
   /** Presentation only: which of the weapon's swings this is (`WeaponMotion`). */
@@ -180,6 +193,17 @@ export const PLAYER_ACTOR_ID: ActorId = 'player';
 /** Whether a hit counts as the player's: their own, or one credited to them (/w/Thrall). */
 export function isPlayerCredited(info: { readonly sourceId: ActorId; readonly creditedToId?: ActorId }): boolean {
   return info.sourceId === PLAYER_ACTOR_ID || info.creditedToId === PLAYER_ACTOR_ID;
+}
+
+/**
+ * Whether a hit's splat shows as another source's (`hitsplat_spawned.otherSource`): one on an NPC that
+ * the player did not deal and was not credited with. Outside Yama's Judge, which we do not simulate,
+ * the solo captures show 17 and 13 only there: nibblers on the pillars (inferno-waves-1-68-packet-data.txt
+ * P:592), a collapse on its nibblers (Q:52488), hits on Zuk's shield (inferno-waves-69-zuk-packet-data.txt);
+ * and never on the player, nor from a thrall (Duke's thrall hits are all 16).
+ */
+function isOtherSourceSplat(source: ActorBase, target: ActorBase, attack: AttackResolution): boolean {
+  return target.kind !== 'player' && !isPlayerCredited({ sourceId: source.id, creditedToId: attack.creditedToId });
 }
 
 export interface DamageAppliedInfo {
@@ -218,6 +242,8 @@ export interface TargetHitParams {
    * spells), so an encounter can match a hit to its launch; an undelayed hit's is the tick it lands.
    */
   readonly launchTick: number;
+  /** Set on a hit of the player's thrall, which is asked about only under `resolveCreditedTargetHits`. */
+  readonly via?: 'thrall';
 }
 
 /** A queued NPC hit on the player at its prayer check, as `EncounterEngineRules.npcHitProtectionOverride` sees it. */
@@ -228,7 +254,13 @@ export interface NpcHitPrayerCheck {
 }
 
 export type TargetHitResolution =
-  | { readonly kind: 'damage'; readonly damage: number; readonly blockStatDrains?: boolean }
+  | {
+      readonly kind: 'damage';
+      readonly damage: number;
+      readonly blockStatDrains?: boolean;
+      /** The game message when `blockStatDrains` drops an effect that would have lowered the target's Defence. */
+      readonly defenceDrainBlockedMessage?: string;
+    }
   | { readonly kind: 'heal'; readonly amount: number };
 
 export interface CombatBridge {
@@ -238,8 +270,11 @@ export interface CombatBridge {
   incomingDamageMultiplier?: number;
   outgoingDamageMultiplier?: number;
   specDamageMultiplier?: number;
+  redemptionDamageCap?: number;
   /** The encounter's `EncounterEngineRules.resolveTargetHitDamage`, bound to its context. */
   resolveTargetHitDamage?(hit: TargetHitParams): TargetHitResolution;
+  /** The encounter's `EncounterEngineRules.resolveCreditedTargetHits`. */
+  resolveCreditedTargetHits?: boolean;
   /** The encounter's `EncounterEngineRules.npcHitProtectionOverride`, bound to its context. */
   npcHitProtectionOverride?(hit: NpcHitPrayerCheck): PrayerReduction | null;
   getAttackSpeed?(attacker: ActorBase): number;
@@ -311,6 +346,20 @@ export class CombatSystem {
    * Reset when `canAttack()` schedules the next cooldown.
    */
   private readonly appliedAttackSpeedupByActor = new Map<ActorId, number>();
+  /**
+   * What each actor's last attack replaced: the tick it attacked on, and the next-attack tick, cycle and applied
+   * speedup it had before (absent where it had none). Lets an encounter undo that attack's delay
+   * (`waiveLastAttackDelay`).
+   */
+  private readonly lastAttackDelayByActor = new Map<
+    ActorId,
+    {
+      readonly tick: number;
+      readonly before: number | undefined;
+      readonly cycle: number | undefined;
+      readonly speedup: number | undefined;
+    }
+  >();
   private pendingHitRuntime = new WeakMap<PendingHit, QueuedHitRuntime>();
   private readonly enablePendingHits: boolean;
   private readonly defaultAttackSpeedTicks: number;
@@ -328,6 +377,7 @@ export class CombatSystem {
     this.nextAttackTickByActor.clear();
     this.scheduledAttackCycleByActor.clear();
     this.appliedAttackSpeedupByActor.clear();
+    this.lastAttackDelayByActor.clear();
     this.pendingHitRuntime = new WeakMap<PendingHit, QueuedHitRuntime>();
   }
 
@@ -371,6 +421,25 @@ export class CombatSystem {
     this.nextAttackTickByActor.set(actorId, tick);
     this.scheduledAttackCycleByActor.delete(actorId);
     this.appliedAttackSpeedupByActor.delete(actorId);
+  }
+
+  /**
+   * Takes back the delay the actor's attack on `tick` added, for an encounter whose targets cost none. An earlier
+   * delay still running then runs on as if that attack had not been made, with its own cycle and applied speedup.
+   * With none running the next attack comes on `tick + 1`: a one-tick cycle. Does nothing unless the actor's last
+   * attack was on `tick`.
+   */
+  waiveLastAttackDelay(actorId: ActorId, tick: number): void {
+    const last = this.lastAttackDelayByActor.get(actorId);
+    if (last?.tick !== tick) return;
+    const earlierRuns = last.before !== undefined && last.before > tick;
+    const cycle = earlierRuns ? last.cycle : 1;
+    const speedup = earlierRuns ? last.speedup : undefined;
+    this.nextAttackTickByActor.set(actorId, earlierRuns ? last.before : tick + 1);
+    if (cycle === undefined) this.scheduledAttackCycleByActor.delete(actorId);
+    else this.scheduledAttackCycleByActor.set(actorId, cycle);
+    if (speedup === undefined) this.appliedAttackSpeedupByActor.delete(actorId);
+    else this.appliedAttackSpeedupByActor.set(actorId, speedup);
   }
 
   /**
@@ -459,7 +528,7 @@ export class CombatSystem {
     attacker: ActorBase,
     target: ActorBase,
     bridge: CombatBridge,
-    options: { readonly acceptKillTickTarget?: boolean } = {},
+    options: { readonly acceptKillTickTarget?: boolean; readonly ignoreAttackDelay?: boolean } = {},
   ): boolean {
     const targetAccepts = options.acceptKillTickTarget === true ? canReceiveKillTickSpell : canReceiveNewAttack;
     if (!this.canAttackerAct(world, attacker) || !targetAccepts(target)) {
@@ -467,7 +536,7 @@ export class CombatSystem {
     }
 
     const currentTick = world.tick;
-    if (!this.canAttack(currentTick, attacker, bridge)) {
+    if (!this.canAttack(currentTick, attacker, bridge, options.ignoreAttackDelay === true)) {
       return false;
     }
 
@@ -550,7 +619,11 @@ export class CombatSystem {
   ): boolean {
     const { attacker, target } = request;
     const npcPlayerHit = attacker.kind === 'npc' && target.kind === 'player';
-    const damageCapAtCalculation = npcPlayerHit && request.attack.damageCap !== 'none' ? target.vitals.hp : undefined;
+    const damageCapAtCalculation =
+      npcPlayerHit && (request.attack.damageCap === undefined || request.attack.damageCap === 'target-hp')
+        ? target.vitals.hp
+        : undefined;
+    const capAtImpact = npcPlayerHit && request.attack.damageCap === 'impact-hp';
     let attack = request.attack;
     if (npcPlayerHit) {
       const roll = this.normalizeNonNegativeInt(resolveDamage(attack.rolledDamage, this.random));
@@ -650,7 +723,9 @@ export class CombatSystem {
         launchTick: currentTick,
         impactTick: currentTick + attack.impactDelayTicks,
         rolledDamage: attack.accuracySucceeded ? damageRoll : 0,
+        ...(attack.maxDamage === undefined ? {} : { maxDamage: attack.maxDamage }),
         damageCapAtCalculation,
+        ...(capAtImpact ? { capAtImpact: true } : {}),
         accuracySucceeded: attack.accuracySucceeded,
         damageBonusPercent: attack.damageBonusPercent,
         prayerCheckAt: attack.prayerCheckAt ?? DEFAULT_PRAYER_CHECK_TIMING,
@@ -687,7 +762,15 @@ export class CombatSystem {
       this.isDyingNpcSwingAtPlayer(attacker, target)
     )
       return true;
-    this.applyResolvedHit(world, attacker, target, attack, damageBridge, undefined, damageCapAtCalculation);
+    this.applyResolvedHit(
+      world,
+      attacker,
+      target,
+      attack,
+      damageBridge,
+      undefined,
+      capAtImpact ? (bridge.redemptionDamageCap ?? target.vitals.hp) : damageCapAtCalculation,
+    );
     return true;
   }
 
@@ -750,6 +833,14 @@ export class CombatSystem {
     });
     world.pendingHits.push(pendingHit);
     return pendingHit;
+  }
+
+  /** Reads the overhead for each `'impact-start'` hit landing this tick. Run before the tick's input. */
+  judgeImpactStartPrayers(world: WorldState): void {
+    for (const pendingHit of world.pendingHits) {
+      if (pendingHit.prayerCheckAt !== 'impact-start' || pendingHit.impactTick !== world.tick) continue;
+      pendingHit.judgedProtectionPrayer = this.getActivePrayer(this.requirePendingHitRuntime(pendingHit).target);
+    }
   }
 
   /**
@@ -818,7 +909,10 @@ export class CombatSystem {
       // by flushing queued input at the top of a tick (`Input.onWorldTick`) and firing an
       // attack's `DelayedAction` at the bottom of it (`World.tickRegion`).
       if (this.prayerCheckTick(pendingHit) === world.tick) {
-        pendingHit.judgedProtectionPrayer = this.getActivePrayer(target);
+        // An `'impact-start'` hit already has the overhead `judgeImpactStartPrayers` read.
+        if (pendingHit.prayerCheckAt !== 'impact-start') {
+          pendingHit.judgedProtectionPrayer = this.getActivePrayer(target);
+        }
         if (this.isNpcActor(runtime.source) && this.isPlayerActor(target) && bridge.npcHitProtectionOverride) {
           const override = bridge.npcHitProtectionOverride({
             attackerId: pendingHit.sourceId,
@@ -846,6 +940,7 @@ export class CombatSystem {
           style: pendingHit.style,
           attackKind: pendingHit.attackKind,
           rolledDamage: pendingHit.rolledDamage,
+          maxDamage: pendingHit.maxDamage,
           accuracySucceeded: pendingHit.accuracySucceeded,
           impactDelayTicks: Math.max(0, pendingHit.impactTick - pendingHit.launchTick),
           damageBonusPercent: pendingHit.damageBonusPercent,
@@ -866,7 +961,7 @@ export class CombatSystem {
         // impact-time values in place, so all three are always written.
         { ...bridge, ...(pendingHit.launchDamageMultipliers ?? IDENTITY_DAMAGE_MULTIPLIERS) },
         pendingHit.judgedProtectionPrayer,
-        pendingHit.damageCapAtCalculation,
+        pendingHit.capAtImpact ? (bridge.redemptionDamageCap ?? target.vitals.hp) : pendingHit.damageCapAtCalculation,
         'standard',
         runtime.sourceLife,
         pendingHit.launchTick,
@@ -971,9 +1066,9 @@ export class CombatSystem {
    * engine for environmental damage that names its recoil target (`EnvironmentalDamage.recoilTargetId`).
    * Nothing is reflected onto an attacker in a later life than `attackerLife`, the one that dealt the
    * hit: a projectile that outlives its source still lands, but a revival (the practice HP control) does
-   * not make the new life pay for the old one's hit. Recoil-immune NPCs
-   * (/w/Category:Monsters_immune_to_recoil) need no check: the only one spawned, the Bee Swarm, deals
-   * environmental damage that names no recoil target.
+   * not make the new life pay for the old one's hit. Nor onto an NPC that is `immuneToRecoil`; of the
+   * Wiki's (/w/Category:Monsters_immune_to_recoil), the only one spawned, the Bee Swarm, needs no such
+   * flag, dealing environmental damage that names no recoil target.
    *
    * It lands as a standard player hit, so the encounter's target-hit rule
    * (`EncounterEngineRules.resolveTargetHitDamage`) and the target's hit cap apply to it as to any
@@ -989,6 +1084,7 @@ export class CombatSystem {
     attackerLife: number = lifeGenerationOf(attacker),
   ): void {
     if (!this.isNpcActor(attacker) || !this.isPlayerActor(victim) || !attacker.alive) return;
+    if (attacker.immuneToRecoil === true) return;
     if (lifeGenerationOf(attacker) !== attackerLife) return;
     if (!wearsRecoilRing(victim)) return;
     const reflected = recoilDamage(damage);
@@ -1088,15 +1184,21 @@ export class CombatSystem {
   private prayerCheckTick(pendingHit: PendingHit): number {
     const timing = pendingHit.prayerCheckAt ?? DEFAULT_PRAYER_CHECK_TIMING;
     if (timing === 'launch') return pendingHit.launchTick;
-    if (timing === 'impact') return pendingHit.impactTick;
+    if (timing === 'impact' || timing === 'impact-start') return pendingHit.impactTick;
     return Math.min(pendingHit.impactTick, pendingHit.launchTick + timing.afterLaunchTicks);
   }
 
-  private canAttack(currentTick: number, attacker: ActorBase, bridge: CombatBridge): boolean {
-    const nextAllowedTick = this.nextAttackTickByActor.get(attacker.id) ?? Number.NEGATIVE_INFINITY;
-    if (currentTick < nextAllowedTick) {
+  private canAttack(currentTick: number, attacker: ActorBase, bridge: CombatBridge, ignoreDelay = false): boolean {
+    const before = this.nextAttackTickByActor.get(attacker.id);
+    if (!ignoreDelay && currentTick < (before ?? Number.NEGATIVE_INFINITY)) {
       return false;
     }
+    this.lastAttackDelayByActor.set(attacker.id, {
+      tick: currentTick,
+      before,
+      cycle: this.scheduledAttackCycleByActor.get(attacker.id),
+      speedup: this.appliedAttackSpeedupByActor.get(attacker.id),
+    });
 
     const attackSpeed = this.getAttackSpeed(attacker, bridge);
 
@@ -1131,6 +1233,7 @@ export class CombatSystem {
       style: override.style ?? baseAttack.style,
       attackKind: override.attackKind ?? baseAttack.attackKind,
       rolledDamage: override.rolledDamage ?? baseAttack.rolledDamage,
+      maxDamage: override.maxDamage,
       accuracySucceeded: override.accuracySucceeded ?? baseAttack.accuracySucceeded,
       impactDelayTicks: this.normalizeNonNegativeInt(override.impactDelayTicks ?? baseAttack.impactDelayTicks),
       applyPoison: override.applyPoison,
@@ -1189,21 +1292,35 @@ export class CombatSystem {
     // they could never land a 0 and would leave the player stuck at 1 HP.
     const resolved = this.normalizeNonNegativeInt(resolveDamage(attack.rolledDamage, this.random));
     const minDamageOnHit = source.kind === 'player' ? 1 : 0;
-    let baseDamage = attack.accuracySucceeded ? Math.max(minDamageOnHit, resolved) : 0;
-    if (attack.damageBonusPercent) {
-      baseDamage += Math.floor((baseDamage * attack.damageBonusPercent) / 100);
-    }
-    if (damageMode === 'standard' && source.kind === 'player') {
-      baseDamage = scalePlayerHitDamage(baseDamage, {
-        outgoingDamageMultiplier: bridge.outgoingDamageMultiplier ?? 1,
-        specialAttackDamageMultiplier: attack.usingSpecialAttack ? (bridge.specDamageMultiplier ?? 1) : 1,
-      });
-    }
+    // The roll and the hit's maximum take the same steps, so a maximum roll stays the maximum.
+    const scaleRoll = (roll: number): number => {
+      let damage = Math.max(minDamageOnHit, roll);
+      if (attack.damageBonusPercent) damage += Math.floor((damage * attack.damageBonusPercent) / 100);
+      if (damageMode === 'standard' && source.kind === 'player') {
+        damage = scalePlayerHitDamage(damage, {
+          outgoingDamageMultiplier: bridge.outgoingDamageMultiplier ?? 1,
+          specialAttackDamageMultiplier: attack.usingSpecialAttack ? (bridge.specDamageMultiplier ?? 1) : 1,
+        });
+      }
+      return damage;
+    };
+    let baseDamage = attack.accuracySucceeded ? scaleRoll(resolved) : 0;
+    const rolledDamage = baseDamage;
+    // The roll is the hit's maximum: its own maximum (`maxDamage`), scaled as the roll was.
+    let rolledMax =
+      attack.accuracySucceeded &&
+      attack.maxDamage !== undefined &&
+      attack.maxDamage > 0 &&
+      rolledDamage === scaleRoll(attack.maxDamage);
 
     let blockStatDrains = false;
+    let defenceDrainBlockedMessage: string | undefined;
+    // A thrall's hit, credited to the player: the encounter's target-hit rule sees it only if it asks to.
+    const thrallHit =
+      !this.isPlayerActor(source) && isPlayerCredited({ sourceId: source.id, creditedToId: attack.creditedToId });
     if (
       damageMode === 'standard' &&
-      this.isPlayerActor(source) &&
+      (this.isPlayerActor(source) || (thrallHit && bridge.resolveCreditedTargetHits === true)) &&
       this.isNpcActor(target) &&
       bridge.resolveTargetHitDamage
     ) {
@@ -1214,6 +1331,7 @@ export class CombatSystem {
         damage: baseDamage,
         accurate: attack.accuracySucceeded,
         launchTick,
+        ...(thrallHit ? { via: 'thrall' as const } : {}),
       });
       if (targetHit.kind === 'heal') {
         this.applyHealingImpact(world, source, target, attack, bridge, targetHit.amount);
@@ -1221,6 +1339,12 @@ export class CombatSystem {
       }
       baseDamage = this.normalizeNonNegativeInt(targetHit.damage);
       blockStatDrains = targetHit.blockStatDrains === true;
+      defenceDrainBlockedMessage = blockStatDrains ? targetHit.defenceDrainBlockedMessage : undefined;
+      // A hit its target changed shows no max-hit splat: no capture has one on a changed hit. Leviathan
+      // doubles magic at the wound and in the pathfinder's area, and none of its packet logs' 43s is on
+      // a magic hit; its 43s are all ranged, which the wound passes through unchanged
+      // (`LEVIATHAN_WOUND_HITS`, `LEVIATHAN_AREA_RANGED_HITS`). A lowered hit is no maximum anyway.
+      if (baseDamage !== rolledDamage) rolledMax = false;
     }
     const damageApplied = this.applyDamage(
       source,
@@ -1259,11 +1383,17 @@ export class CombatSystem {
     };
     bridge.events.emit(hitAppliedEvent);
 
+    const hitsplatType = attack.hitsplatType ?? (damageApplied.effectiveDamage > 0 ? 'damage' : 'block');
+    // A maximum roll that lands in full: one prayer, a cap or the target's remaining hitpoints lowered
+    // is not shown as a maximum.
+    const maxHit = hitsplatType === 'damage' && rolledMax && damageApplied.effectiveDamage === rolledDamage;
     const hitsplatEvent: TickEventPayload<'hitsplat_spawned'> = {
       type: 'hitsplat_spawned',
       targetId: target.id,
       amount: damageApplied.effectiveDamage,
-      hitsplatType: attack.hitsplatType ?? (damageApplied.effectiveDamage > 0 ? 'damage' : 'block'),
+      hitsplatType,
+      ...(maxHit ? { maxHit: true } : {}),
+      ...(isOtherSourceSplat(source, target, attack) ? { otherSource: true } : {}),
     };
     const splashed = attack.splashesOnMiss === true && !attack.accuracySucceeded && target.kind === 'player';
     if (!splashed) bridge.events.emit(hitsplatEvent);
@@ -1284,6 +1414,10 @@ export class CombatSystem {
             ? attack.postHitEffects.filter(appliesOnAccurateHit)
             : [];
       const eligible = blockStatDrains ? landed.filter((effect) => !isStatDrainEffect(effect)) : landed;
+      // Only a reduction the hit would really have made: one that landed, not a blocked target's every special.
+      if (defenceDrainBlockedMessage !== undefined && landed.some(lowersDefence)) {
+        bridge.events.emit({ type: 'game_message', kind: 'game', segments: [{ text: defenceDrainBlockedMessage }] });
+      }
       if (eligible.length > 0) {
         applySpecialAttackEffects(source, target, damageApplied.effectiveDamage, eligible, world.tick);
       }
@@ -1362,6 +1496,7 @@ export class CombatSystem {
       targetId: target.id,
       amount: 0,
       hitsplatType: 'block',
+      ...(isOtherSourceSplat(source, target, attack) ? { otherSource: true } : {}),
     } satisfies TickEventPayload<'hitsplat_spawned'>);
     bridge.onDamageApplied?.({
       tick: world.tick,
@@ -1381,13 +1516,13 @@ export class CombatSystem {
   }
 
   /**
-   * A player hit the target absorbs as healing (`EncounterEngineRules.resolveTargetHitDamage`): it
-   * heals the target instead of damaging it, showing a block splat when that heals nothing, and is
+   * A player (or credited thrall) hit the target absorbs as healing (`EncounterEngineRules.resolveTargetHitDamage`):
+   * it heals the target instead of damaging it, showing a block splat when that heals nothing, and is
    * reported as a 0-damage hit. Like a zero impact it has no further effect.
    */
   private applyHealingImpact(
     world: WorldState,
-    source: PlayerActor,
+    source: ActorBase,
     target: NpcActor,
     attack: AttackResolution,
     bridge: CombatBridge,
@@ -1425,6 +1560,8 @@ export class CombatSystem {
       hpBefore,
       hpAfter: target.vitals.hp,
       expectedHit: attack.expectedHit,
+      ...(this.isNpcActor(source) ? { sourceNpcTypeId: source.npcTypeId } : {}),
+      ...(attack.creditedToId === undefined ? {} : { creditedToId: attack.creditedToId }),
     });
   }
 
@@ -1517,10 +1654,7 @@ export class CombatSystem {
       baseDamage = Math.max(0, Math.floor(baseDamage * bridge.incomingDamageMultiplier));
     }
     const prayerAdjustedDamage = this.calculateDamage(baseDamage, attackType, activePrayer, prayerReduction);
-    const cappedDamage =
-      damageCapAtCalculation === undefined
-        ? prayerAdjustedDamage
-        : Math.min(prayerAdjustedDamage, damageCapAtCalculation);
+    const cappedDamage = capToCalculationHp(prayerAdjustedDamage, damageCapAtCalculation);
     const mitigatedDamage =
       cappedDamage > 0 &&
       this.isNpcActor(source) &&

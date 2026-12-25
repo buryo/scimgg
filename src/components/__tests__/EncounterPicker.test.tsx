@@ -17,18 +17,26 @@ vi.mock('../../encounters/catalog', async (importOriginal) => {
 // Use fixture presentation data so this test verifies the picker's RENDERING
 // behavior independent of which encounters have actually shipped.
 vi.mock('../encounterPickerMeta', () => {
-  const presentation: Record<string, { title: string; tagline: string; blurb: string; entryName?: string }> = {
-    yama_p3: { title: 'Yama', tagline: 'Phase 3', blurb: 'Face Yama in the final phase.' },
+  const presentation: Record<
+    string,
+    { title?: string; tagline?: string; blurb?: string; entryName?: string; section?: string; thumb?: string }
+  > = {
+    yama_p3: { title: 'Yama', tagline: 'Phase 3', blurb: 'Face Yama in the final phase.', thumb: '/yama.png' },
     beta_boss: { title: 'Beta Boss', tagline: 'In progress', blurb: 'Test the next encounter.', entryName: 'Awakened' },
   };
+  // The large library's fixture kinds (`createLargeRegistry`): a raid's and a wave fight's sections.
+  const sectionOf = (kind: string) => (kind.startsWith('raid_') ? 'Raids' : kind.startsWith('wave_') ? 'Waves' : null);
   return {
     VARIANT_REWARD_ICON: {},
-    encounterPresentationModuleForKind: (kind: string) =>
-      presentation[kind] ? { kind, presentation: presentation[kind] } : undefined,
+    encounterPresentationModuleForKind: (kind: string) => {
+      const section = sectionOf(kind);
+      if (section) return { kind, presentation: { section } };
+      return presentation[kind] ? { kind, presentation: presentation[kind] } : undefined;
+    },
   };
 });
 
-// The Train action is driven by which encounters have training. Pin that here so these
+// The Learn action is driven by which encounters have training. Pin that here so these
 // assertions describe the RENDERING rule rather than which bosses happen to ship lessons today.
 vi.mock('../trainingCourses', () => ({
   hasTrainingForEncounter: (kind: string) => kind === 'yama_p3' || kind === 'zuk',
@@ -207,8 +215,7 @@ describe('EncounterPicker', () => {
     const betaBoss = screen.getByText('Beta Boss').closest('.picker-boss') as HTMLElement;
 
     expect(within(betaBoss).getByText('Beta')).toBeInTheDocument();
-    // A rail row is dense and draws its own border when selected, so the marker sheds its frame.
-    expect(betaBoss.querySelector('.picker-boss-heading .status-badge--compact')).not.toBeNull();
+    expect(within(betaBoss).queryByLabelText('Lessons available')).toBeNull();
     expect(betaBoss.querySelector('.picker-boss-heading .picker-boss-name')).toHaveTextContent('Beta Boss');
 
     fireEvent.click(betaBoss);
@@ -328,9 +335,9 @@ describe('EncounterPicker', () => {
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('omits the Train action when onTutorialMode is not provided', () => {
+  it('omits the Learn action when onTutorialMode is not provided', () => {
     renderPicker();
-    expect(screen.queryByRole('button', { name: 'Train' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Learn' })).toBeNull();
   });
 
   it('defaults the selection to the encounter the user is currently in', () => {
@@ -391,6 +398,21 @@ describe('EncounterPicker', () => {
     expect(props.onEnter).not.toHaveBeenCalled();
   });
 
+  it('keeps browsing local until the player commits to a fight', () => {
+    const props = renderPicker({ initialSelection: { kind: 'zulrah' } });
+    const encounter = screen.getByRole('combobox', { name: 'Encounter' });
+    expect(encounter).toHaveValue('zulrah');
+
+    fireEvent.click(within(rail()).getByText('Vardorvis'));
+    expect(encounter).toHaveValue('vardorvis');
+    fireEvent.change(encounter, { target: { value: 'yama_p3' } });
+    expect(within(rail()).getByText('Yama').closest('.picker-boss')).toHaveClass('active');
+    fireEvent.change(screen.getByPlaceholderText('Search encounters...'), { target: { value: 'zulrah' } });
+    expect(encounter).toHaveValue('zulrah');
+    expect(props.onConfigure).not.toHaveBeenCalled();
+    expect(props.onEnter).not.toHaveBeenCalled();
+  });
+
   it('opens on a chosen encounter at its first row, and ignores one it cannot show', () => {
     const { unmount } = render(
       <EncounterPicker
@@ -409,15 +431,36 @@ describe('EncounterPicker', () => {
     expect(within(rail()).getByText('Vardorvis').closest('.picker-boss')).toHaveClass('active');
   });
 
-  it('never badges a boss as a tutorial — the picker signals availability by action', () => {
+  it('marks lessons in both boss lists and on the exact playable fight, not every contract', () => {
     renderPicker({ onTutorialMode: vi.fn() });
     const yama = within(rail()).getByText('Yama').closest('.picker-boss') as HTMLElement;
+    expect(within(yama).getByLabelText('Lessons available')).toHaveTextContent('Lessons');
+    expect(within(yama).getByText('Lessons')).toBeVisible();
+    expect(screen.getByRole('option', { name: 'Yama (Lessons)' })).toHaveValue('yama_p3');
+    expect(screen.getByRole('option', { name: 'Zulrah' })).toHaveValue('zulrah');
+    expect(within(contractRow('Standard')).getByLabelText('Lessons available')).toBeVisible();
+    expect(within(contractRow('Hard Mode')).queryByLabelText('Lessons available')).toBeNull();
+    expect(detail().querySelector('.picker-hero-title')).not.toHaveTextContent('Lessons');
+    expect(within(detail()).getByRole('button', { name: 'Learn' })).toBeInTheDocument();
+  });
 
-    // A chip beside a boss name reads as "this encounter IS a tutorial". The
-    // Train button carries the signal instead.
-    expect(yama.querySelector('.picker-badge, .status-badge')).toBeNull();
-    expect(detail().querySelector('.picker-hero-title .picker-badge, .picker-hero-title .status-badge')).toBeNull();
-    expect(within(detail()).getByRole('button', { name: 'Train' })).toBeInTheDocument();
+  it('pairs Beta and Lessons in the rail, native selector and header of a single fight', () => {
+    const registry = createRegistry();
+    registry.register('zuk', () => ({}) as never, {
+      kind: 'zuk',
+      displayName: 'Zuk',
+      description: 'Single fight',
+      mapSquare: { x: 0, y: 0 },
+      playerStart: [0, 0],
+      isWorkInProgress: true,
+    });
+    renderPicker({ encounterRegistry: registry, currentEncounterKind: 'zuk', onTutorialMode: vi.fn() });
+    expect(screen.getByRole('option', { name: 'Zuk (Beta, Lessons)' })).toHaveValue('zuk');
+    for (const heading of ['.picker-boss.active .picker-boss-heading', '.picker-hero-title']) {
+      const badges = document.querySelector(`${heading} .encounter-badges`)!;
+      expect([...badges.children].map((badge) => badge.textContent)).toEqual(['Beta', 'Lessons']);
+    }
+    expect(within(detail()).getAllByLabelText('Lessons available')).toHaveLength(1);
   });
 
   it('reserves no badge space for a boss without tutorials', () => {
@@ -430,12 +473,12 @@ describe('EncounterPicker', () => {
     expect(detail().querySelector('.picker-hero-title .picker-badge, .picker-hero-title .status-badge')).toBeNull();
   });
 
-  it('offers the Train action only for the boss that has tutorials', () => {
+  it('offers the Learn action only for the boss that has tutorials', () => {
     renderPicker({ onTutorialMode: vi.fn() });
-    expect(within(detail()).getByRole('button', { name: 'Train' })).toBeInTheDocument();
+    expect(within(detail()).getByRole('button', { name: 'Learn' })).toBeInTheDocument();
 
     fireEvent.click(within(rail()).getByText('Zulrah').closest('.picker-boss') as HTMLElement);
-    expect(within(detail()).queryByRole('button', { name: 'Train' })).toBeNull();
+    expect(within(detail()).queryByRole('button', { name: 'Learn' })).toBeNull();
   });
 
   describe('the Inferno', () => {
@@ -544,5 +587,112 @@ describe('EncounterPicker', () => {
       renderPicker();
       expect(detail().querySelector('.encounter-credits')).toBeNull();
     });
+  });
+});
+
+/**
+ * A library of 42 fights in registry order, `Fight 0` to `Fight 41`: every fifth from the third a raid,
+ * every fifth from the fifth a wave fight, the rest with no presentation at all (no art, no section).
+ */
+function createLargeRegistry() {
+  const registry = new EncounterRegistry();
+  for (let i = 0; i < 42; i++) {
+    const kind = i % 5 === 2 ? `raid_${i}` : i % 5 === 4 ? `wave_${i}` : `boss_${i}`;
+    registry.register(kind, () => ({}) as never, {
+      kind,
+      displayName: `Fight ${i}`,
+      description: `Fixture fight ${i}`,
+      mapSquare: { x: i, y: i },
+      playerStart: [0, 0],
+    });
+  }
+  return registry;
+}
+
+describe('EncounterPicker sections', () => {
+  /** The rail as listed: each section heading with the fight names under it, up to the next heading. */
+  const listedSections = () => {
+    const sections = new Map<string, string[]>();
+    let current: string[] = [];
+    for (const element of rail().children) {
+      if (element.classList.contains('picker-rail-section')) {
+        current = [];
+        sections.set(element.textContent ?? '', current);
+      } else {
+        current.push(element.querySelector('.picker-boss-name')?.textContent ?? '');
+      }
+    }
+    return sections;
+  };
+  const sectionNames = () => [...listedSections().keys()];
+  const namesIn = (section: string) => listedSections().get(section);
+  const optgroups = () =>
+    [...document.querySelectorAll('.picker-mobile-select optgroup')].map((group) => ({
+      label: group.getAttribute('label'),
+      options: group.querySelectorAll('option').length,
+    }));
+  const pressed = () => rail().querySelector('[aria-pressed="true"] .picker-boss-name')?.textContent;
+
+  it('lists a large library by section, each in registry order, the sections where their first fight is', () => {
+    renderPicker({ encounterRegistry: createLargeRegistry() });
+
+    // Fights with no section are Bosses; no fight is Awakened, so it is not listed.
+    expect(sectionNames()).toEqual(['Bosses', 'Raids', 'Waves']);
+    expect(namesIn('Raids')).toEqual([
+      'Fight 2',
+      'Fight 7',
+      'Fight 12',
+      'Fight 17',
+      'Fight 22',
+      'Fight 27',
+      'Fight 32',
+      'Fight 37',
+    ]);
+    expect(namesIn('Bosses')).toHaveLength(42 - 8 - 8);
+    expect(namesIn('Bosses')?.slice(0, 4)).toEqual(['Fight 0', 'Fight 1', 'Fight 3', 'Fight 5']);
+    expect(optgroups()).toEqual([
+      { label: 'Bosses', options: 26 },
+      { label: 'Raids', options: 8 },
+      { label: 'Waves', options: 8 },
+    ]);
+    // The first registered fight is selected, as before sections.
+    expect(pressed()).toBe('Fight 0');
+    // No stand-in letters for fights without art.
+    expect(rail().querySelector('.picker-boss-pic')).toBeNull();
+  });
+
+  it('searches section names too, and selects the first fight listed', () => {
+    renderPicker({ encounterRegistry: createLargeRegistry() });
+    const search = screen.getByPlaceholderText('Search encounters...');
+
+    fireEvent.change(search, { target: { value: 'raids' } });
+    expect(sectionNames()).toEqual(['Raids']);
+    expect(pressed()).toBe('Fight 2');
+
+    // Fight 4 is a wave fight registered before Fights 40 and 41, so Waves comes first and holds the selection.
+    fireEvent.change(search, { target: { value: 'fight 4' } });
+    expect(sectionNames()).toEqual(['Waves', 'Bosses']);
+    expect(namesIn('Bosses')).toEqual(['Fight 40', 'Fight 41']);
+    expect(pressed()).toBe('Fight 4');
+    expect(optgroups()).toEqual([
+      { label: 'Waves', options: 1 },
+      { label: 'Bosses', options: 2 },
+    ]);
+  });
+
+  it('lists no section when nothing matches', () => {
+    renderPicker({ encounterRegistry: createLargeRegistry() });
+    fireEvent.change(screen.getByPlaceholderText('Search encounters...'), { target: { value: 'no such fight' } });
+    expect(sectionNames()).toEqual([]);
+    expect(optgroups()).toEqual([]);
+    expect(screen.getByRole('option', { name: 'No encounters found' })).toBeInTheDocument();
+    expect(within(detail()).getByText('No encounters found.')).toBeInTheDocument();
+  });
+
+  it("shows a fight's own thumbnail where it has one", () => {
+    renderPicker();
+    const yama = within(rail()).getByText('Yama').closest('.picker-boss');
+    expect(yama?.querySelector('.picker-boss-pic img')).toHaveAttribute('src', '/yama.png');
+    expect(within(rail()).getByText('Zulrah').closest('.picker-boss')?.querySelector('.picker-boss-pic')).toBeNull();
   });
 });

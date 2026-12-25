@@ -1,5 +1,7 @@
 import type { ArenaConfig } from '../../core/arena/ArenaConfig';
+import type { EncounterLocInteractionTarget } from '../../core/encounters/types';
 import {
+  OLM_BARRIER_LOC_ID,
   OLM_CHEST_CRYSTAL_LOC_ID,
   OLM_EXIT_CRYSTAL_LOC_ID,
   OLM_HEAD_EMPTY_LOC_ID,
@@ -7,12 +9,17 @@ import {
   OLM_RIGHT_CLAW_EMPTY_LOC_ID,
   OLM_SEQS,
 } from '../../npcs/olm/constants';
+import { CollisionFlag } from '../../rs/collision/CollisionFlag';
+import { createCollisionMap } from '../../rs/collision/WalkabilityAnalyzer';
 import type { Coordinate } from '../../types/simulation';
 
 export const GREAT_OLM_KIND = 'great_olm';
 
 export const OLM_CLAW_SPECIAL_EVENT = 'olm_claw_special';
-/** A Crystal Burst erupting at `position` (its sound cue; the eruption has no graphic). */
+/**
+ * A Crystal Burst erupting at `position` (no graphic or sound of its own; its `3821` plays with the
+ * shatter's `1338` a tick later).
+ */
 export const OLM_CRYSTAL_BURST_EVENT = 'olm_crystal_burst';
 export const OLM_PHASE_ANIM_EVENT = 'olm_phase_anim';
 /** The Left Claw's Auto-Heal running its course (its end sound). */
@@ -29,6 +36,15 @@ export const OLM_EXIT_CRYSTAL_EVENT = 'olm_exit_crystal';
 export const OLM_MAGIC_SPLASH_EVENT = 'olm_magic_splash';
 /** A P1/P2 transition's crystal wave launching (its sound, from `position`). */
 export const OLM_TRANSITION_WAVE_EVENT = 'olm_transition_wave';
+/**
+ * A Fire (7558) doused at `position`, with `method`: the spell's name, or {@link OLM_DOUSE_ITEM_METHOD}
+ * for a water vessel (the splash sound on that tile and the method's own sounds).
+ */
+export const OLM_FIRE_DOUSED_EVENT = 'olm_fire_doused';
+/** Targeted Falling Crystals being cast (its launch sound, from the mouth tile `position`). */
+export const OLM_TARGETED_CRYSTALS_CAST_EVENT = 'olm_targeted_crystals_cast';
+/** `OLM_FIRE_DOUSED_EVENT.method` for a douse with a water vessel rather than a spell. */
+export const OLM_DOUSE_ITEM_METHOD = 'item';
 /** Where a transition wave's launch sound plays from (recordings: every one of 600). */
 export const OLM_TRANSITION_WAVE_SOUND_ORIGIN: Coordinate = [33, 43];
 /**
@@ -78,14 +94,22 @@ export type OlmSide = 'east' | 'west';
 export type OlmSidePreference = 'east' | 'west' | 'random';
 export type OlmHeadDirection = 'LEFT' | 'MIDDLE' | 'RIGHT';
 /** Olm's elements, in setup and draw order (the Random draw is replayed); each later one is appended. */
-export const OLM_ELEMENTS = ['acid'] as const;
+export const OLM_ELEMENTS = ['acid', 'flame', 'crystal'] as const;
 export type OlmElement = (typeof OLM_ELEMENTS)[number];
 export function isOlmElement(value: unknown): value is OlmElement {
   return OLM_ELEMENTS.some((element) => element === value);
 }
 export type OlmElementState = OlmElement | 'empowered';
-/** The element's name in the rise's chat line is sent in this color (RSProx `<col=00ff00>acid</col>`). */
-export const OLM_ELEMENT_CHAT_COLORS: Record<OlmElement, string> = { acid: '#00ff00' };
+/**
+ * The element's name in the rise's chat line is sent in this color (RSProx `<col=00ff00>acid</col>`;
+ * `<col=ff0000>flame</col>` in `sub-843`, `sub-3282` and `sub-820`; `<col=ff00ff>crystal</col>` in
+ * `sub-820`, `sub-843`, `sub-3282`, `sub-3285` and the Challenge Mode `sub-3389`).
+ */
+export const OLM_ELEMENT_CHAT_COLORS: Record<OlmElement, string> = {
+  acid: '#00ff00',
+  flame: '#ff0000',
+  crystal: '#ff00ff',
+};
 export type OlmPhase = 1 | 2 | 3 | 'head';
 export type PrayerSphereType = 'magic' | 'range' | 'melee';
 
@@ -124,17 +148,89 @@ export const OLM_ENTRANCE_Y = 34;
 export const OLM_ENTRANCE_MIN_X = 31;
 export const OLM_ENTRANCE_MAX_X = 34;
 
+/** Mystical Barrier row (`y = 33`) and its four south approach tiles (`y = 32`, `x = 31..34`). */
+export const OLM_BARRIER_Y = 33;
+export const OLM_BARRIER_APPROACH_Y = 32;
+export const OLM_ANTEROOM_MIN_Y = 21;
+export const OLM_BARRIER_KEY = 'olm-barrier';
+
+/**
+ * Mystical barrier (cache 2772 LOC `29879`, 4x1 at `[31, 33]`, rotation 2, actions `['Pass', 'Quick-pass']`).
+ * Players enter from `[31..34, 32]` via `Quick-pass` (`oploc2` in RSProx `sub-843`, `sub-3282`, `sub-3285`, `sub-3389`).
+ */
+export const OLM_BARRIER_LOC_INTERACTION: EncounterLocInteractionTarget = {
+  key: OLM_BARRIER_KEY,
+  locId: OLM_BARRIER_LOC_ID,
+  position: [OLM_ENTRANCE_MIN_X, OLM_BARRIER_Y],
+  sizeX: OLM_ENTRANCE_MAX_X - OLM_ENTRANCE_MIN_X + 1,
+  sizeY: 1,
+  name: 'Mystical barrier',
+  option: 'Quick-pass',
+  approachTiles: [
+    [31, OLM_BARRIER_APPROACH_Y],
+    [32, OLM_BARRIER_APPROACH_Y],
+    [33, OLM_BARRIER_APPROACH_Y],
+    [34, OLM_BARRIER_APPROACH_Y],
+  ],
+};
+
+export const OLM_LOC_INTERACTIONS: readonly EncounterLocInteractionTarget[] = [OLM_BARRIER_LOC_INTERACTION];
+
 /** Blocked crystal-rock corner tile in map `50,89`. */
 export const OLM_BLOCKED_NE_CORNER: Coordinate = [37, 52];
 
-/** South-center entrance inside the mystical barrier. */
-export const OLM_PLAYER_START: Coordinate = [32, 38];
+/** Default P1 opening start: outside the Mystical Barrier in the anteroom (RSProx `sub-3285@16291`). */
+export const OLM_PLAYER_START: Coordinate = [32, 31];
+/** In-room start for direct P2/P3/Head starts and `Start 4:1 (Mage Dead)`. */
+export const OLM_ARENA_PLAYER_START: Coordinate = [32, 38];
 
 /** Walkable 1-tile wall alcoves used in Tumeken's shadow 12:0 East and 8:1 West cycles. */
 export const OLM_WEST_ALCOVE: Coordinate = [27, 40];
 export const OLM_EAST_ALCOVE: Coordinate = [38, 48];
 
-/** Returns true for the 183 contiguous walkable floor tiles of OpenRS2 cache 2772 map `50,89`. */
+/**
+ * The rows a Flame Wall can be centered on (`36..50`): both walls (`corridorY ± 1`) must fit on
+ * floor rows `35..51`. In 264 RuneLogs raids (784 casts) and all RSProx / outside.wiki captures,
+ * every cast was centered on `36..50`, with zero casts on `y <= 35` (6,856 player-ticks on row 35)
+ * or `y >= 51` (33,439 player-ticks on row 51).
+ *
+ * A real cast additionally requires both wall rows (`corridorY - 1` and `corridorY + 1`) to lie
+ * inside the head's current FOV ({@link isInOlmFov}):
+ * - South (`East RIGHT` / `West LEFT`, FOV `34..44`): `corridorY in [36..43]` (`y = 44` fails).
+ * - North (`East LEFT` / `West RIGHT`, FOV `44..52`): `corridorY in [45..50]` (`y = 44` fails).
+ * - `MIDDLE` (FOV `39..49`): `corridorY in [40..48]` (`y = 39` and `y = 49` fail).
+ *
+ * Whenever either wall row falls outside `35..51` or outside head FOV, the attack fails silently
+ * with no projectiles, chat, auto fallback, catch-up, or cooldown ("Flame Skip").
+ */
+export const OLM_FLAME_WALL_MIN_CORRIDOR_Y = OLM_ARENA_RECT.minY + 1;
+export const OLM_FLAME_WALL_MAX_CORRIDOR_Y = OLM_ARENA_RECT.maxY - 2;
+
+/** Returns true when rows `y - 1` and `y + 1` both fit on floor rows `35..51`. */
+export function hasOlmFlameWallRoom(playerPos: Readonly<Coordinate>): boolean {
+  const y = playerPos[1];
+  return y >= OLM_FLAME_WALL_MIN_CORRIDOR_Y && y <= OLM_FLAME_WALL_MAX_CORRIDOR_Y;
+}
+
+/**
+ * Returns true when Olm can deploy a Flame Wall centered on `playerPos` while facing
+ * `headDirection` on `side`: both wall rows (`y ± 1`) must fit on `35..51` and lie inside
+ * {@link isInOlmFov}.
+ */
+export function canSpawnOlmFlameWallAt(
+  playerPos: Readonly<Coordinate>,
+  headDirection: OlmHeadDirection,
+  side: OlmSide,
+): boolean {
+  if (!hasOlmFlameWallRoom(playerPos)) return false;
+  const y = playerPos[1];
+  return (
+    isInOlmFov(headDirection, side, [OLM_ARENA_RECT.minX, y - 1]) &&
+    isInOlmFov(headDirection, side, [OLM_ARENA_RECT.minX, y + 1])
+  );
+}
+
+/** Returns true for the 183 contiguous walkable combat floor tiles of OpenRS2 cache 2772 map `50,89`. */
 export function isOlmMainFloorTile(x: number, y: number): boolean {
   if (y === OLM_ENTRANCE_Y) {
     return x >= OLM_ENTRANCE_MIN_X && x <= OLM_ENTRANCE_MAX_X;
@@ -143,6 +239,23 @@ export function isOlmMainFloorTile(x: number, y: number): boolean {
   if (x < OLM_ARENA_RECT.minX || x > OLM_ARENA_RECT.maxX) return false;
   if (x === OLM_BLOCKED_NE_CORNER[0] && y === OLM_BLOCKED_NE_CORNER[1]) return false;
   return true;
+}
+
+/**
+ * Returns true for the 114 contiguous walkable anteroom tiles south of the Mystical Barrier (`y = 21..32`)
+ * in OpenRS2 cache 2772 map `50,89` (excluding the 1x3 Rope LOC `29996` at `[32, 22..24]` and the storage
+ * units at `[28, 31]` and `[37, 31]`). Zero interior wall flags sit inside this region.
+ */
+export function isOlmAnteroomTile(x: number, y: number): boolean {
+  if (y === 32) return x >= 31 && x <= 34;
+  if (y === 31) return x >= 29 && x <= 36;
+  if (y >= 27 && y <= 30) return x >= 27 && x <= 37;
+  if (y === 25 || y === 26) return x >= 27 && x <= 38;
+  if (y === 24) return x >= 27 && x <= 37 && x !== 32;
+  if (y === 23) return x >= 28 && x <= 37 && x !== 32;
+  if (y === 22) return x >= 28 && x <= 36 && x !== 32;
+  if (y === 21) return x >= 29 && x <= 35;
+  return false;
 }
 
 /**
@@ -260,34 +373,61 @@ export function olmHeadAttackSeq(direction: OlmHeadDirection, empowered: boolean
 }
 
 /**
- * Builds Great Olm's walkable arena configuration: all 183 walkable floor tiles of map `50,89`
+ * Builds Great Olm's walkable arena configuration: all 183 combat floor tiles of map `50,89`
  * (`x in [28..37], y in [35..52]` minus `(37, 52)` rock, plus entrance `x in [31..34], y = 34`),
- * plus the active wall's opposite Shadow alcove (`[27, 40]` when Olm is East, `[38, 48]` when Olm
- * is West).
+ * the 114 anteroom tiles south of the Mystical Barrier (`y in [21..32]`), plus the active wall's
+ * opposite Shadow alcove (`[27, 40]` when Olm is East, `[38, 48]` when Olm is West), minus any
+ * currently burning Flame Wall tiles. Row `y = 33` (the Mystical Barrier) stays solid (`OBJECT`),
+ * so players can only cross into the chamber by interacting with the barrier.
+ *
+ * Every other tile of the map square is solid (`OBJECT`), so the pathfinder refuses a diagonal step
+ * past one, as the game does: a diagonal step also needs both tiles beside it open (RuneLite
+ * `runelite-api/src/main/java/net/runelite/api/coords/WorldArea.java` `canTravelInDirection`, lines
+ * 408-434, at 66929bf79576d404e4ed239487f9441fb80b3780). In the pinned cache the room's wall beside
+ * each alcove (`[27, 39]`, `[27, 41]`, `[38, 47]`, `[38, 49]`) and the NE rock carry `OBJECT`, and a
+ * Flame Wall tile carries LOC `26209` while it blocks (RSProx `sub-3282`): shape 10, clip type 1, so
+ * `OBJECT` and no projectile blocker. `OBJECT` alone leaves line of sight as it was.
  */
-export function buildOlmArenaConfig(side: OlmSide | null): ArenaConfig {
+export function buildOlmArenaConfig(side: OlmSide | null, blockedFireTiles?: ReadonlySet<string>): ArenaConfig {
   const walkableTiles = new Set<string>();
-  for (let x = OLM_ARENA_RECT.minX; x <= OLM_ARENA_RECT.maxX; x++) {
-    for (let y = OLM_ENTRANCE_Y; y <= OLM_ARENA_RECT.maxY; y++) {
-      if (!isOlmMainFloorTile(x, y)) continue;
-      walkableTiles.add(`${x},${y}`);
+  for (let x = OLM_WEST_ALCOVE[0]; x <= OLM_EAST_ALCOVE[0]; x++) {
+    for (let y = OLM_ANTEROOM_MIN_Y; y <= OLM_ARENA_RECT.maxY; y++) {
+      if (!isOlmAnteroomTile(x, y) && !isOlmMainFloorTile(x, y)) continue;
+      const key = `${x},${y}`;
+      if (blockedFireTiles?.has(key)) continue;
+      walkableTiles.add(key);
     }
   }
   if (side === 'east') {
-    walkableTiles.add(`${OLM_WEST_ALCOVE[0]},${OLM_WEST_ALCOVE[1]}`);
+    const key = `${OLM_WEST_ALCOVE[0]},${OLM_WEST_ALCOVE[1]}`;
+    if (!blockedFireTiles?.has(key)) walkableTiles.add(key);
   } else if (side === 'west') {
-    walkableTiles.add(`${OLM_EAST_ALCOVE[0]},${OLM_EAST_ALCOVE[1]}`);
+    const key = `${OLM_EAST_ALCOVE[0]},${OLM_EAST_ALCOVE[1]}`;
+    if (!blockedFireTiles?.has(key)) walkableTiles.add(key);
   }
   return {
     bounds: {
       minX: OLM_WEST_ALCOVE[0],
       maxX: OLM_EAST_ALCOVE[0],
-      minY: OLM_ENTRANCE_Y,
+      minY: OLM_ANTEROOM_MIN_Y,
       maxY: OLM_ARENA_RECT.maxY,
       width: OLM_EAST_ALCOVE[0] - OLM_WEST_ALCOVE[0] + 1,
-      height: OLM_ARENA_RECT.maxY - OLM_ENTRANCE_Y + 1,
+      height: OLM_ARENA_RECT.maxY - OLM_ANTEROOM_MIN_Y + 1,
     },
     walkableTiles,
-    collisionMap: null,
+    collisionMap: solidOutside(walkableTiles),
   };
+}
+
+/** Map square (50, 89), the Olm room's tiles. */
+const OLM_MAP_SQUARE_TILES = 64;
+
+function solidOutside(walkableTiles: ReadonlySet<string>) {
+  const collisionMap = createCollisionMap(OLM_MAP_SQUARE_TILES, OLM_MAP_SQUARE_TILES);
+  for (let x = 0; x < OLM_MAP_SQUARE_TILES; x++) {
+    for (let y = 0; y < OLM_MAP_SQUARE_TILES; y++) {
+      if (!walkableTiles.has(`${x},${y}`)) collisionMap.flag(x, y, CollisionFlag.OBJECT);
+    }
+  }
+  return collisionMap;
 }

@@ -1,10 +1,12 @@
 import type { MonsterStatOverrides } from '../../types/monsterStatOverride';
 import type { RestorableStat } from '../../types/playerState';
+import type { Raid } from '../../types/raid';
 import type { Coordinate, FailCondition, MechanicsConfig, PrayerType, SimulationEvent } from '../../types/simulation';
 import type { NpcActor } from '../actors/NpcActor';
 import type { PlayerActor } from '../actors/PlayerActor';
 import type { ActorId, DamageType, EquipmentSlot } from '../actors/types';
 import type { ArenaConfig } from '../arena/ArenaConfig';
+import type { MeleeReach } from '../combat/attackTypes';
 import type {
   AttackResolution,
   DamageAppliedInfo,
@@ -21,6 +23,7 @@ import type { EffectiveCombatParams } from '../combat/weaponCombatData';
 import type { EncounterVisualBatch } from '../events/encounterVisual';
 import type { EmittableGameEvent, TickEvents } from '../events/TickEvents';
 import type { AttackKind, HitsplatType, OverheadTextSegment } from '../events/types';
+import type { NpcBounds } from '../movement';
 import type { NpcDefinitionCollection } from '../npcs';
 import type { WorldState } from '../WorldState';
 import type { EncounterCommand } from './commands';
@@ -100,6 +103,12 @@ export function resolveDynamic<T>(value: EncounterDynamic<T> | undefined, ctx: E
 }
 
 export interface EncounterEngineRules {
+  /**
+   * The raid the encounter takes place in. Raid-only items (`ItemActionDef.raid`), special attacks
+   * (`SpecialAttackDef.raid`) and passives (the Keris partisan of the sun's) work only where it matches;
+   * absent, they are refused or do nothing.
+   */
+  readonly raid?: Raid;
   /** Burst/Barrage fan-out and the Venator bow ricochet are off only where an encounter models single combat. */
   multiCombat?: boolean;
   prayerRestrictions?: {
@@ -112,6 +121,12 @@ export interface EncounterEngineRules {
     modifyDrainResistance?(params: EncounterPrayerDrainParams, ctx: EncounterEngineContext): number;
   };
   itemRestrictions?: {
+    /**
+     * Refuse every potion whose dose restores Hitpoints, mixes and teas included: the click spends
+     * nothing (the Tombs of Amascut's Dehydration). Unlike `blockHealing`, which lets the item be used
+     * without its heal, it does not reach special attacks or passives.
+     */
+    blockHealingPotions?: boolean;
     blockHealing?: boolean;
     blockPrayerRestore?: boolean;
     healingMultiplier?: number;
@@ -152,6 +167,14 @@ export interface EncounterEngineRules {
    */
   playerAttackAlwaysAccurate?(attack: EncounterPlayerAttackRef, ctx: EncounterEngineContext): boolean;
   validateAttack?(attackKind: AttackKind, targetId: ActorId, ctx: EncounterEngineContext): boolean | null;
+  /**
+   * Whether the player's attack on `attack.targetId` may start while their attack delay is still running: one that
+   * "may be attacked on attack cooldown". `attack.style` is the one it will be delivered in, a special attack's or a
+   * manual cast's included. The attack then launches as any other, and adds its own delay from its tick, which
+   * `onPlayerAttackStarted` may waive (`waivePlayerAttackDelay`). Read each tick the player would attack but for the
+   * delay, so it must be side-effect free.
+   */
+  playerAttackIgnoresDelay?(attack: EncounterPlayerAttackRef, ctx: EncounterEngineContext): boolean;
   incomingDamageMultiplier?: EncounterDynamic<number>;
   outgoingDamageMultiplier?: EncounterDynamic<number>;
   /**
@@ -161,11 +184,20 @@ export interface EncounterEngineRules {
    * damage reduction, temporary immunity, or a target that absorbs hits as healing).
    *
    * - `damage`: the hit deals this instead (a negative or non-finite value deals 0), and
-   *   `blockStatDrains` drops its stat-drain effects (`isStatDrainEffect`).
+   *   `blockStatDrains` drops its stat-drain effects (`isStatDrainEffect`). With it,
+   *   `defenceDrainBlockedMessage` is the game message for a dropped effect that would have lowered
+   *   Defence on this hit (`lowersDefence`); silent when absent.
    * - `heal`: the hit is absorbed. The target heals `amount` (a block splat if that heals nothing)
    *   and the hit does nothing else: no on-hit effects, equipment procs or bolt self-damage.
    */
   resolveTargetHitDamage?(hit: TargetHitParams, ctx: EncounterEngineContext): TargetHitResolution;
+  /**
+   * Also resolve hits credited to the player through `resolveTargetHitDamage` (the player's thrall's,
+   * marked `via: 'thrall'`). Off by default: a thrall's hit is otherwise left as it rolled. The hit
+   * keeps its own roll, so a thrall's 0 stays 0 (no player minimum), and a `heal` resolution heals the
+   * target as for a player hit.
+   */
+  readonly resolveCreditedTargetHits?: boolean;
   /**
    * How the protection prayer judged against a queued NPC hit on the player reduces it, in place of the
    * attack's own `prayerReduction`. Asked once per hit, on its prayer-check tick
@@ -221,6 +253,12 @@ export interface EncounterEngineRules {
    * (`EncounterContext.lockPlayerActionsUntil`) holds, which already drops every input.
    */
   playerStunned?: EncounterDynamic<boolean>;
+  /**
+   * An additional blocked rectangle for the player's routes: a walk, the approach to an NPC to attack
+   * or interact with, and the approach to an object. Read after the NPC band. The destination previews
+   * (`getLocInteractionDestination`) do not read it.
+   */
+  playerPathObstacle?: EncounterDynamic<NpcBounds | undefined>;
 }
 
 /** The worn ammunition slot and a worn Dizana's quiver, both stored in supplies rather than PlayerEquipment. */
@@ -256,10 +294,54 @@ export interface InterfacePress {
  * encounter-specific state or use replay data as a command-routing API.
  */
 export type EncounterNpcInteraction = { readonly kind: 'npcInteraction'; readonly targetId: ActorId };
+/** A click on one of the encounter's interactable scenery objects, by its {@link EncounterLocInteractionTarget.key}. */
+export type EncounterLocInteraction = { readonly kind: 'locInteraction'; readonly key: string };
+/**
+ * Where an NPC interaction resolves from (`Encounter.getNpcInteractionReach`): within `range` tiles
+ * of the NPC's footprint, through the same obstruction test as an attack (`isInAttackRange` with
+ * walls): line of sight beyond one tile, and at one tile a wall-free cardinal edge, or line of sight
+ * to a diagonal tile too with `meleeReach: 'diagonal'`.
+ */
+export interface NpcInteractionReach {
+  readonly range: number;
+  readonly meleeReach: MeleeReach;
+}
+
+/** Standing beside the NPC, as for a melee attack: every interaction an encounter does not widen. */
+export const DEFAULT_NPC_INTERACTION_REACH: NpcInteractionReach = { range: 1, meleeReach: 'cardinal' };
+
 export type EncounterInput =
   | { readonly kind: 'equipmentSlotClick'; readonly slot: EquipmentClickSlot }
   | ({ readonly kind: 'interfaceClick' } & EncounterInterfaceClick)
-  | EncounterNpcInteraction;
+  | EncounterNpcInteraction
+  | EncounterLocInteraction;
+
+/**
+ * A scenery object (a cache loc the map already draws) the player can click to use, declared by the
+ * encounter (`Encounter.getLocInteractionTargets`). The engine owns the walk and the interaction
+ * state; the encounter owns where the object is, where it can be used from, and what using it does.
+ *
+ * The click is a red-X interaction: while it is pending the player walks to the nearest approach
+ * tile the route search reaches (`findPathToAnyTile`), any walk, attack, talk or Take click replaces
+ * it, and an NPC the player stands under is held (docs/architecture/npc-combat-movement.md). It
+ * resolves on the tick the player stands on an approach tile after moving, through
+ * `Encounter.onLocInteraction`.
+ */
+export interface EncounterLocInteractionTarget {
+  /** Stable id of this object within the encounter. Recorded in replays, so never rename one. */
+  readonly key: string;
+  /** Cache loc id of the object as the map places it, for the viewport's click target. */
+  readonly locId: number;
+  /** South-west tile of the object's footprint, in simulation tiles. */
+  readonly position: Coordinate;
+  readonly sizeX: number;
+  readonly sizeY: number;
+  /** Menu text, shown as `<option> <name>`: the cache loc's name and its first option. */
+  readonly name: string;
+  readonly option: string;
+  /** Every tile the object can be used from. At least one. */
+  readonly approachTiles: readonly Coordinate[];
+}
 
 export interface NpcMovementRequest {
   npcId: string;
@@ -329,11 +411,11 @@ export interface EncounterContext {
    */
   queueNpcHit?: (attack: NpcAttackRequest) => void;
   /**
-   * Resolve a committed NPC attack that reaches the player during hazard resolution. Uses the
+   * Resolve a committed NPC hit during a hazard or post-turn mechanic. Uses the
    * shared combat rules with the current HP and prayer, without starting another attack or
    * deferring the impact to the player's turn.
    */
-  applyNpcImpact?: (attack: Omit<NpcAttackRequest, 'impactDelayTicks'>) => void;
+  applyNpcImpact?: (attack: ImmediateNpcImpact) => void;
   /** Read the combat stream when the encounter calculates an NPC hit outside its normal turn. */
   rollCombat?: () => number;
   /** Tick-local player inputs the encounter may react to (parry clicks, etc.). */
@@ -369,6 +451,22 @@ export interface EncounterContext {
    * the walk pose instead and lets an attack playing keep its animation ({@link PlayerForcedMove}).
    */
   forceMovePlayer: (position: Coordinate, options?: { readonly sequenceId?: number; readonly stumble?: true }) => void;
+  /**
+   * Walk the player straight onto `position`, one or two tiles away, as a scripted step through tiles
+   * they could not path across: an ordinary movement in every way (path, facing, collision flags,
+   * history, `movement` event) except that it is one walked step whatever its length. The true tile
+   * changes at once and the renderer walks there at walking pace, about two ticks for two tiles, so
+   * bind the player's movement if they should not set off again before it is drawn. The queued walk
+   * ends as a teleport's does (`didLastTickDiscardWalkTarget`), taking a pending item pickup with it.
+   * Call it after the player's own step (`onLocInteraction`, `processPostTick`) and only on a tick
+   * they took none: it replaces that tick's movement rather than adding to it.
+   */
+  walkPlayerTo: (position: Coordinate) => void;
+  /**
+   * Drain `points` prayer points at once, to no less than 0 (ignored under Infinite Prayer). Emptying
+   * them switches every prayer off, as running out does.
+   */
+  drainPlayerPrayer: (points: number) => void;
   /**
    * The encounter's run state has changed its `getEngineRules()` (a modifier took effect): the engine
    * re-reads them, applying a changed `playerMaxHpReduction` from base max HP without healing.
@@ -412,6 +510,11 @@ export interface EncounterContext {
    * next tick, whichever band calls it, so the current tick's step is held either way.
    */
   releasePlayerMovementBind: () => void;
+  /**
+   * Use up the item in inventory slot `slotIndex` by turning it into `withId` (a watering can's next
+   * dose down, an emptied vial), as a consumable's `replace` policy does. An empty slot is left as it is.
+   */
+  replacePlayerInventoryItem: (slotIndex: number, withId: number) => void;
 }
 
 /**
@@ -431,7 +534,17 @@ export interface EncounterRunStartContext {
 export type EncounterCommandContext = Pick<
   EncounterContext,
   'playerPos' | 'tick' | 'world' | 'spawnNpc' | 'despawnNpc'
->;
+> &
+  Partial<Pick<EncounterContext, 'releasePlayerMovementBind'>> & {
+    /**
+     * Drops everything the player has aimed at any NPC, for a command that replaces the fight with
+     * actors that may reuse earlier ids (a practice phase jump): the attack in progress, the
+     * remembered last target the HUD reads, attack clicks still buffered for this tick's input band,
+     * and every thrall's memory of the player's target. The attack cooldown, special attack energy
+     * and every other input stand.
+     */
+    readonly resetPlayerHostileTargets?: () => void;
+  };
 
 export type EncounterCompletionOwnership = 'encounter-owned' | 'external-owned';
 
@@ -470,12 +583,24 @@ export interface EncounterPlayerAttackContext {
   readonly resetPlayerAttackDelay: () => void;
 }
 
+export interface EncounterPlayerAttackStartedContext extends EncounterPlayerAttackContext {
+  /**
+   * The player's own attack this hook is running for adds no attack delay. The next attack comes when it would have
+   * had this one not been made (the delay still running from an earlier attack runs on), and no sooner than next
+   * tick. A thrall's launch has no delay, so for one it does nothing.
+   */
+  readonly waivePlayerAttackDelay: () => void;
+}
+
 export interface EncounterPlayerAttackResolvedContext extends EncounterPlayerAttackContext {
   /** Request an engine-owned target-specific pause through an absolute resume tick. */
   readonly pausePlayerAutoAttack: (targetId: ActorId, resumeTick: number) => void;
 }
 
-/** A player attack as `playerDamageRoll` and `playerAttackAlwaysAccurate` see it: its style and target. */
+/**
+ * A player attack as `playerDamageRoll`, `playerAttackAlwaysAccurate` and `playerAttackIgnoresDelay` see it: the
+ * style it is delivered in and its target.
+ */
 export interface EncounterPlayerAttackRef {
   readonly style: DamageType;
   readonly targetId: ActorId;
@@ -494,10 +619,29 @@ export interface EncounterPlayerAttackStartedInfo {
    */
   readonly accurate: boolean;
   readonly rolledDamage: number;
+  /**
+   * The attack's later hits on this same target, in landing order, with the launch-time meaning of
+   * `accurate` and `rolledDamage` above: a Scythe of vitur's second and third hits, the later splats of a
+   * claw special, a second hit that rolls its own accuracy. Absent for a single hit. Other targets' hits
+   * (a Burst, a Sweep) are not here. It is still one launch: an encounter that counts attacks counts it once.
+   */
+  readonly additionalHits?: readonly EncounterPlayerAttackHitRoll[];
   /** The spell cast, by its catalog name, when the attack is one. */
   readonly spellId?: string;
+  /**
+   * The primary hit's launch rolls gave it a poison effect (a Smoke spell's chance, a poisoned
+   * weapon's), which it applies on landing if it deals damage and the target can be poisoned.
+   */
+  readonly carriesPoison?: true;
   /** See {@link EncounterPlayerAttackInfo.via}. */
   readonly via?: 'thrall';
+}
+
+/** One more hit of a launch on its target; see {@link EncounterPlayerAttackStartedInfo.additionalHits}. */
+export interface EncounterPlayerAttackHitRoll {
+  readonly attackType: DamageType;
+  readonly accurate: boolean;
+  readonly rolledDamage: number;
 }
 
 export interface NpcAttackRequest {
@@ -524,7 +668,8 @@ export interface NpcAttackRequest {
    * behavior for essentially every NPC: accuracy and prayer are both decided on the
    * tick the NPC attacks, and the projectile flight is only a visual delay. Use
    * `{ afterLaunchTicks: n }` for an attack whose animation precedes its release by `n`
-   * ticks (JalTok-Jad), and `'impact'` only for a mechanic that genuinely resolves late.
+   * ticks (JalTok-Jad), and `'impact'` or `'impact-start'` (before that tick's clicks) only for a mechanic
+   * that genuinely resolves late.
    */
   readonly prayerCheckAt?: PrayerCheckTiming;
   /** The actor the hit counts as dealt by: `'player'` for the player's thrall. See {@link AttackResolution.creditedToId}. */
@@ -534,6 +679,8 @@ export interface NpcAttackRequest {
   /** See {@link AttackResolution.splashesOnMiss}. */
   readonly splashesOnMiss?: true;
 }
+
+export type ImmediateNpcImpact = Omit<NpcAttackRequest, 'impactDelayTicks'> & Pick<AttackResolution, 'hitsplatType'>;
 
 export interface EnvironmentalDamage {
   baseDamage: DamageValue;
@@ -547,11 +694,12 @@ export interface EnvironmentalDamage {
   applyPoison?: number;
   /**
    * The splat a damaging hit shows instead of the red one (Duke's bile pools show a poison splat,
-   * Vardorvis' bleed its bleed splat). Presentation only: the hit is still a direct hit, not a poison
-   * pulse, so Redemption and the encounter's `onPlayerDamageTaken` treat it like any other. A zero
-   * still shows a block. The hit sound follows the splat's type (a bleed splat is silent).
+   * Vardorvis' bleed its bleed splat, the Doom's acid blood a venom splat). Presentation only: the hit is
+   * still a direct hit, not a poison pulse, so Redemption and the encounter's `onPlayerDamageTaken` treat it
+   * like any other. A zero still shows a block. The hit sound follows the splat's type (a bleed splat is
+   * silent).
    */
-  hitsplatType?: 'poison' | 'bleed';
+  hitsplatType?: 'poison' | 'venom' | 'bleed';
   /**
    * The hit switches protection prayers off and refuses them until this many ticks after it lands
    * ("You've been injured and can't use protection prayers!"). Captures of other bosses show the
@@ -567,6 +715,13 @@ export interface EnvironmentalDamage {
    * is not a registered, living NPC, nothing is reflected.
    */
   recoilTargetId?: ActorId;
+  /**
+   * The player's HP when this hit was calculated, for a hit committed on an earlier tick than it lands:
+   * the damage, after protection-prayer mitigation, is capped to it, so healing in between can survive
+   * it (tick eating, docs/architecture/tick-eating.md). Absent, environmental damage is uncapped. Set it
+   * only where the hazard is known or decided to commit its damage early (Olm's portal).
+   */
+  hpAtCalculation?: number;
 }
 
 export interface EncounterTickResult {
@@ -605,6 +760,11 @@ export interface MechanicsToggleInfo {
    */
   choices?: readonly MechanicsChoice[];
   /**
+   * Show ordered choices as stops on a slider instead of segments. An unreadable saved value
+   * shows the encounter's fallback, which need not be the first stop.
+   */
+  choiceSlider?: { fallback: string };
+  /**
    * Disable this control when its parent is off and appears in the same settings list.
    * Separate setup pickers stay editable for preselection without changing their parent.
    */
@@ -619,9 +779,10 @@ export interface MechanicsToggleInfo {
    */
   info?: string | readonly MechanicsInfoSegment[];
   /**
-   * When this control takes effect, for one that is live now but whose moment comes later in the
-   * run: TzKal-Zuk's choices on an Inferno run that starts at wave 1. A few words at most, shown
-   * as the row's own trailing note; return null once it applies and the row shows nothing.
+   * When this control takes effect, for one that is live now but whose moment comes later: in the
+   * run (TzKal-Zuk's choices on an Inferno run that starts at wave 1), or in the next one (a setup
+   * choice changed since the run opened). A few words at most, shown as the row's own trailing note;
+   * return null once it applies and the row shows nothing.
    *
    * The control stays enabled either way. This is for settings that are DEFERRED, never for ones
    * that cannot apply — those belong disabled, with the reason beside them.
@@ -719,7 +880,7 @@ export interface DebugFlagInfo {
 export interface EncounterRouteQueryCodec {
   /** Every parameter name it reads or writes. */
   readonly params: readonly string[];
-  /** The mechanics `search` asks for; null when it carries none of `params`. A bad value falls back to a valid one, and it never throws. */
+  /** The mechanics `search` asks for; null leaves the saved setup in charge. A bad value falls back to a valid one, and it never throws. */
   readonly read: (search: URLSearchParams) => Partial<MechanicsConfig> | null;
   /** The raw query, without `?`, for the saved `mechanics`; '' for the default setup, so the plain route stays plain. */
   readonly write: (mechanics: Readonly<Partial<MechanicsConfig>>) => string;
@@ -919,7 +1080,7 @@ export interface Encounter {
    * state from this hook.
    */
   onPlayerAttackResolved?(info: EncounterPlayerAttackInfo, ctx: EncounterPlayerAttackResolvedContext): void;
-  onPlayerAttackStarted?(info: EncounterPlayerAttackStartedInfo, ctx: EncounterPlayerAttackContext): void;
+  onPlayerAttackStarted?(info: EncounterPlayerAttackStartedInfo, ctx: EncounterPlayerAttackStartedContext): void;
 
   /**
    * A pure query, asked synchronously at click time. It must NOT queue anything: the caller still
@@ -927,8 +1088,23 @@ export interface Encounter {
    * that a replay reproduces the click exactly.
    */
   acceptsInput?(input: EncounterInput, ctx: EncounterEngineContext): boolean;
-  /** Resolve a claimed non-combat interaction once the player is adjacent to its NPC. */
+  /**
+   * How near the player must be to a claimed NPC interaction's target, asked each tick the
+   * interaction is pending: the player stands still while in reach and otherwise walks toward the
+   * NPC. Absent, or `undefined` for a target, is cardinal contact ({@link DEFAULT_NPC_INTERACTION_REACH}).
+   * Whatever the reach, the player faces the NPC while the interaction is pending and on the tick it
+   * resolves, as while attacking it (`SimulationEngine`).
+   */
+  getNpcInteractionReach?(targetId: ActorId, ctx: EncounterEngineContext): NpcInteractionReach | undefined;
+  /** Resolve a claimed non-combat interaction once the player is in its reach ({@link getNpcInteractionReach}). */
   onNpcInteraction?(input: EncounterNpcInteraction, ctx: EncounterContext): void;
+  /**
+   * The scenery objects the player can use in this encounter. Static for the encounter's life: the
+   * viewport reads it for click targets and menu entries, the engine for routing.
+   */
+  getLocInteractionTargets?(): readonly EncounterLocInteractionTarget[];
+  /** Resolve an object interaction on the tick the player stands on one of its approach tiles. */
+  onLocInteraction?(input: EncounterLocInteraction, ctx: EncounterContext): void;
 
   getSnapshot(ctx: EncounterSnapshotContext): EncounterSnapshot;
   getOutcome(): EncounterOutcome;
@@ -985,6 +1161,12 @@ export interface Encounter {
    * State only — dragging the health slider must never spawn or remove actors.
    */
   syncBossHp?(hp: number, ctx: Pick<EncounterContext, 'world'>): void;
+  /**
+   * Practice tool: false while the boss HP slider and presets must do nothing although a boss NPC is
+   * still in the world (Great Olm's falling head, kept until its removal but out of the fight). Absent
+   * means they always apply.
+   */
+  acceptsBossHpChange?(): boolean;
   /**
    * Practice tool: called INSTEAD of a plain HP set when the player picks a named
    * preset from the manifest's {@link EncounterControls.bossHpPresets}. A preset is a

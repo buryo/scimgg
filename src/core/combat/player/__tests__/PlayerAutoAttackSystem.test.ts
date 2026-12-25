@@ -1150,6 +1150,87 @@ describe('processPlayerAutoAttack — first-party ordinary attack route', () => 
     ]);
   });
 
+  it('tells the encounter about every Scythe hit on its target in the one launch notification', () => {
+    const world = makeWorld(10, { size: 3, formulaStats: FIRST_PARTY_TARGET_STATS });
+    const player = getRequiredPlayer(world);
+    player.equipment = { weapon: SCYTHE_OF_VITUR };
+    player.equipmentStats = createEmptyStats();
+    // Accuracy then damage per hit: [miss, hit for 5, miss], as solo OeNrkmq8@3811's [0, 14, 0].
+    const random = vi
+      .fn<() => number>()
+      .mockReturnValueOnce(0.999_999)
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0.999)
+      .mockReturnValueOnce(0.999_999)
+      .mockReturnValue(0);
+    const deps = { ...makeDeps(world, new CombatSystem()), random, onPlayerAttackStarted: vi.fn() };
+
+    processPlayerAutoAttack(player, deps);
+
+    expect(deps.onPlayerAttackStarted).toHaveBeenCalledOnce();
+    expect(deps.onPlayerAttackStarted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetId: 'yama',
+        attackType: 'melee',
+        accurate: false,
+        additionalHits: [
+          { attackType: 'melee', accurate: true, rolledDamage: 5 },
+          { attackType: 'melee', accurate: false, rolledDamage: 0 },
+        ],
+      }),
+    );
+  });
+
+  it.each([
+    [0, 0.5, true],
+    [0.5, 0, false],
+  ])("tells the encounter whether a Smoke cast's poison roll (%d) succeeded", (roll, laterRolls, carriesPoison) => {
+    const world = makeWorld(10, { formulaStats: FIRST_PARTY_TARGET_STATS });
+    const player = getRequiredPlayer(world);
+    player.equipment = { weapon: 11998 }; // Smoke battlestaff: the air and fire runes.
+    player.manualCastSpell = 'Smoke Barrage';
+    mockGetFormulaStyle.mockReturnValue('magic');
+    mockFormulaStyleToDamageType.mockReturnValue('magic');
+    mockFormulaStyleToAttackKind.mockReturnValue('magic_shadow');
+    // In flight, so the queued hit still holds the poison it rolled.
+    mockHitDelayFromEndTime.mockReturnValue(2);
+    // Accuracy, damage and the hit's poison roll draw `roll`; any later draw gives the opposite result,
+    // so a second poison roll for the notification would disagree with the queued hit.
+    const random = vi
+      .fn<() => number>()
+      .mockReturnValueOnce(roll)
+      .mockReturnValueOnce(roll)
+      .mockReturnValueOnce(roll)
+      .mockReturnValue(laterRolls);
+    const deps = { ...makeDeps(world, new CombatSystem()), random, onPlayerAttackStarted: vi.fn() };
+    deps.combatSupplies = {
+      ...deps.combatSupplies,
+      runePouch: { kind: 'standard', slots: [{ id: RUNE.blood }, { id: RUNE.death }, null] },
+    };
+
+    processPlayerAutoAttack(player, deps);
+
+    expect(deps.onPlayerAttackStarted).toHaveBeenCalledOnce();
+    const info = deps.onPlayerAttackStarted.mock.calls[0]?.[0];
+    expect(info).toMatchObject({ spellId: 'Smoke Barrage' });
+    const queuedPoison = world.pendingHits[0]?.postHitEffects?.some(({ effect }) => effect === 'poison') ?? false;
+    expect(queuedPoison).toBe(carriesPoison);
+    if (carriesPoison) expect(info).toMatchObject({ carriesPoison: true });
+    else expect(info).not.toHaveProperty('carriesPoison');
+  });
+
+  it('reports no additional hits for a single-hit attack', () => {
+    const world = makeWorld(10);
+    const player = getRequiredPlayer(world);
+    player.equipment = { weapon: AGS };
+    const deps = { ...makeDeps(world, new CombatSystem()), onPlayerAttackStarted: vi.fn() };
+
+    processPlayerAutoAttack(player, deps);
+
+    expect(deps.onPlayerAttackStarted).toHaveBeenCalledOnce();
+    expect(deps.onPlayerAttackStarted.mock.calls[0]?.[0]).not.toHaveProperty('additionalHits');
+  });
+
   it('resolves Dual macuahuitl hit one at base impact and queues hit two one tick later with its own accuracy', () => {
     const world = makeWorld(10, { size: 3, formulaStats: FIRST_PARTY_TARGET_STATS });
     const player = getRequiredPlayer(world);
@@ -2921,6 +3002,59 @@ describe('Swarm hit timing', () => {
     processPlayerAutoAttack(player, makeDeps(world, new CombatSystem()));
     expect(player.specialAttack.energy).toBe(50);
     expect(world.pendingHits.map((hit) => hit.impactTick)).toEqual([12, 13, 13, 13]);
+  });
+});
+
+describe('Snapshot', () => {
+  /** Fires Snapshot from tick 10 at 112 Ranged with amethyst arrows (+55). */
+  function fireSnapshot(weaponId: number, random?: () => number) {
+    mockCalculateHitDelay.mockReturnValue(2);
+    const world = makeWorld(10);
+    const player = getRequiredPlayer(world);
+    const npc = world.getNpcs()[0];
+    if (!npc) throw new Error('Expected a target');
+    npc.formulaStats = {
+      levels: { attack: 1, strength: 1, defence: 1, ranged: 1, magic: 1 },
+      offensive: { atk: 0, ranged: 0, magic: 0, str: 0, rangedStr: 0, magicStr: 0 },
+      defensive: { stab: 0, slash: 0, crush: 0, rangedLight: 0, rangedStandard: 0, rangedHeavy: 0, magic: 0 },
+    } as NpcActor['formulaStats'];
+    player.equipment.weapon = weaponId;
+    player.stats.ranged.current = 112;
+    mockGetFormulaStyle.mockReturnValue('ranged');
+    player.specialAttack = { energy: 100, regenTickCounter: 50, lightbearerEquipped: false };
+    player.isSpecialAttackActive = true;
+    const deps = makeDeps(world, new CombatSystem());
+    deps.combatSupplies = { ...createEmptyCombatSupplies(), equippedAmmo: { id: 21326 } };
+    deps.lookupItemStats = (itemId) => (itemId === 21326 ? { ...createEmptyStats(), rangedStrength: 55 } : null);
+    if (random) deps.random = random;
+    processPlayerAutoAttack(player, deps);
+    return { energy: player.specialAttack.energy, hits: world.pendingHits };
+  }
+
+  it.each([
+    { weaponId: 861, energyLeft: 45 },
+    { weaponId: 12788, energyLeft: 50 },
+  ])('lands both arrows of magic shortbow $weaponId together, up to its own max hit', ({ weaponId, energyLeft }) => {
+    const { energy, hits } = fireSnapshot(weaponId);
+    expect(energy).toBe(energyLeft);
+    expect(hits.map((hit) => hit.impactTick)).toEqual([12, 12]);
+    // floor(0.5 + (112 + 10) x (55 + 64) / 640) = 23.
+    expect(hits.map((hit) => hit.rolledDamage)).toEqual([23, 23]);
+  });
+
+  it('rolls the second arrow on its own when the first misses', () => {
+    // The miss draws no damage roll, so the second arrow takes the last two draws.
+    const random = vi
+      .fn<() => number>()
+      .mockReturnValueOnce(0.999999)
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0.999);
+    const { energy, hits } = fireSnapshot(861, random);
+    expect(random).toHaveBeenCalledTimes(3);
+    expect(energy).toBe(45);
+    expect(hits.map((hit) => hit.accuracySucceeded)).toEqual([false, true]);
+    expect(hits.map((hit) => hit.rolledDamage)).toEqual([0, 23]);
+    expect(hits.map((hit) => hit.impactTick)).toEqual([12, 12]);
   });
 });
 

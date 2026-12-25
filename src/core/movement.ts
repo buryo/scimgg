@@ -1,5 +1,5 @@
 import type { Coordinate } from '../types/simulation';
-import { findPath, findPathToNpc } from './pathfinder';
+import { findPath, findPathToAnyTile, findPathToNpc } from './pathfinder';
 
 export interface MovementResult {
   position: Coordinate;
@@ -58,8 +58,22 @@ export function playerMoveAutopath(
   currentPos: Coordinate,
   targetTile: Coordinate,
   isRunning: boolean = true,
+  obstacle?: NpcBounds,
 ): MovementResult {
-  return walkBfsPath(currentPos, findPath(currentPos, targetTile), isRunning);
+  return walkBfsPath(currentPos, findPath(currentPos, targetTile, obstacle), isRunning);
+}
+
+/**
+ * One tick of walk/run movement toward an object: the route ends on the first of its approach tiles
+ * the search reaches (`findPathToAnyTile`), recomputed from the player's tile each tick as a walk is.
+ */
+export function playerMoveToApproachTiles(
+  currentPos: Coordinate,
+  approachTiles: readonly Coordinate[],
+  isRunning: boolean = true,
+  obstacle?: NpcBounds,
+): MovementResult {
+  return walkBfsPath(currentPos, findPathToAnyTile(currentPos, approachTiles, obstacle), isRunning);
 }
 
 export function playerMoveToNpc(
@@ -67,10 +81,11 @@ export function playerMoveToNpc(
   npcPos: Coordinate,
   npcSize: number,
   isRunning: boolean = true,
+  obstacle?: NpcBounds,
 ): MovementResult {
   // Path to NPC-adjacent (range 1) to get a full-length path.
   // This ensures we move tilesPerTick steps each tick (OSRS behavior)
   // rather than stopping at the first tile within weapon attack range.
-  const bfsPath = findPathToNpc(currentPos, npcPos, npcSize, 1, true);
+  const bfsPath = findPathToNpc(currentPos, npcPos, npcSize, 1, true, obstacle);
   return walkBfsPath(currentPos, bfsPath, isRunning);
 }

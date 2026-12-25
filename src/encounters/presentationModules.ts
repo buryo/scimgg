@@ -14,33 +14,40 @@
  *
  */
 import type { ComponentType } from 'react';
+import { doomAudioRules } from '../audio/doomAudioRules';
 import { dukeAudioRules } from '../audio/dukeAudio';
 import type { SoundRules } from '../audio/EventAudioPlayer';
 import { leviathanAudioRules } from '../audio/leviathanAudioRules';
 import { olmAudioRules } from '../audio/olmAudioRules';
 import { solHereditAudioRules } from '../audio/solHereditAudioRules';
 import { vardorvisAudioRules } from '../audio/vardorvisAudioRules';
+import { verzikAudioRules } from '../audio/verzikAudioRules';
+import { wardensAudioRules } from '../audio/wardensAudioRules';
 import { yamaAudioRules } from '../audio/yamaAudioRules';
 import { zukAudioRules } from '../audio/zukAudioRules';
-import type { EncounterSnapshot } from '../core/encounters/snapshot';
+import { type EncounterSnapshot, isGreatOlmSnapshot } from '../core/encounters/snapshot';
 import type { InterfacePress } from '../core/encounters/types';
 import type { EmittableGameEvent } from '../core/events/TickEvents';
 import type { InterfaceClearArea } from '../layout/interfaceClearArea';
+import { GRAARDOR_NPC_ID, GRAARDOR_SEQS } from '../npcs/bandos/constants';
 import { SOL_NPC_ID } from '../npcs/colosseum/constants';
+import { DOOM_NPC_ID } from '../npcs/doom/actors';
 import { DUKE_NPC_ID } from '../npcs/duke/duke';
 import { ZUK_NPC_ID, ZUK_SEQS } from '../npcs/inferno/constants';
 import { LEVIATHAN_NPC_ID } from '../npcs/leviathan/leviathan';
-import { OLMLET_NPC_ID } from '../npcs/olm/constants';
+import { OLM_HEAD_NPC_ID, OLM_LOC_FIGURE } from '../npcs/olm/constants';
 import { VARDORVIS_NPC_ID } from '../npcs/vardorvis/vardorvis';
 import { ZULRAH_RANGED_NPC_ID, ZULRAH_SEQS } from '../npcs/zulrah/constants';
 import type { BossPortraitConfig } from '../render/preview/bossPortraitFraming';
-import { OSRS_DEFAULT_PITCH } from '../render/projections/Projection3D';
+import { OSRS_DEFAULT_PITCH, OSRS_MIN_FOV_SCALE } from '../render/projections/Projection3D';
+import { createDoomSceneBuilder } from '../render/scene/doomSceneBuilder';
 import { createDukeSceneBuilder, DUKE_ASLEEP_MENU_TYPE } from '../render/scene/dukeSceneBuilder';
 import { createLeviathanSceneBuilder } from '../render/scene/leviathanSceneBuilder';
 import { createLobbySceneBuilder } from '../render/scene/lobbySceneBuilder';
 import { createOlmSceneBuilder } from '../render/scene/olmSceneBuilder';
 import type { SceneBuilderFactory } from '../render/scene/sceneBuilderFactory';
 import { createSolHereditSceneBuilder } from '../render/scene/solHereditSceneBuilder';
+import { createVerzikSceneBuilder } from '../render/scene/verzikSceneBuilder';
 import { createYamaSceneBuilder } from '../render/scene/yamaSceneBuilder';
 import { createZukSceneBuilder } from '../render/scene/zukSceneBuilder';
 import type { WidgetModelSource } from '../render/widgetModel/widgetModelPoser';
@@ -48,21 +55,24 @@ import type { NpcType } from '../rs/config/npctype/NpcType';
 import { YAMA_NPC_ID } from '../rs/model/NpcModelLoader';
 import type { SceneNpcHighlight } from '../types/npcHighlight';
 import type { Coordinate, MechanicsConfig } from '../types/simulation';
-import { DUKE_KIND, LEVIATHAN_KIND, VARDORVIS_KIND } from './catalog';
+import { BANDOS_KIND, DOOM_KIND, DUKE_KIND, LEVIATHAN_KIND, VARDORVIS_KIND, WARDENS_KIND } from './catalog';
 import { FIRST_COLOSSEUM_WAVE, LAST_COLOSSEUM_WAVE } from './colosseum/waves/waveTable';
+import { DOOM_SEQS } from './doom/constants';
+import { doomNpcHighlights } from './doom/trueTiles';
 import { DUKE_SEQS } from './duke/constants';
-import { OLM_SIDE_KEY } from './greatOlm/controls';
 import { FIRST_INFERNO_WAVE, INFERNO_PRACTICE_START_TILE, WAVE_67_JAD_TILE, ZUK_WAVE } from './inferno/constants';
 import { INFERNO_START_WAVE_KEY } from './inferno/controls';
 import { LEVIATHAN_CENTER, START_TILE as LEVIATHAN_START_TILE } from './leviathan/arena';
 import { LEVIATHAN_SEQS } from './leviathan/constants';
 import { LEVIATHAN_START_PHASE_KEY } from './leviathan/controls';
 import { PATHFINDER_CORNERS } from './leviathan/pathfinder';
+import { WARDEN_STANDING_NPC_ID } from './lobby/metadata';
 import { ENCOUNTER_CORE_MODULES, encounterKindsOf } from './modules';
 import { COLOSSEUM_START_WAVE_KEY } from './solHeredit/controls';
 import { vardorvisNpcHighlights } from './vardorvis/axeTrueTiles';
 import { StrangleOverlay } from './vardorvis/StrangleOverlay';
 import { strangleBlocksGameView } from './vardorvis/strangleInterface';
+import { VERZIK_PHASE_THREE_NPC_ID, VERZIK_PHASE_THREE_SEQS } from './verzik/constants';
 
 /** Orbit camera the scene opens on. Omit to accept the default south-facing view. */
 export interface EncounterCameraConfig {
@@ -76,10 +86,19 @@ export interface EncounterCameraConfig {
   readonly zoom?: number;
 }
 
+type OpeningViewport = {
+  readonly width: number;
+  readonly height: number;
+  /** Fixed's own scene height, when it is drawn magnified (`Viewport.logicalHeight`): its camera stands nearer. */
+  readonly logicalHeight?: number;
+};
+
 /** Display-only chrome for the encounter picker (hero art, thumbnails, taglines). */
 export interface EncounterPresentation {
   /** Short title for the rail entry and detail headline (falls back to descriptor displayName). */
   readonly title?: string;
+  /** The encounter picker's section for the fight; absent, it is listed under Bosses. */
+  readonly section?: 'Waves' | 'Awakened' | 'Raids';
   /** Full hero render (transparent PNG), shown in the detail pane. */
   readonly heroArt?: string;
   /** When true, render the hero as a full standing figure anchored right (vs. a centered bust). */
@@ -91,6 +110,8 @@ export interface EncounterPresentation {
   readonly tagline?: string;
   /** Short phase/wave identity retained when setup hides the descriptive copy. */
   readonly setupContext?: string;
+  /** One line under the library portrait when the setup context alone doesn't distinguish the available starts. */
+  readonly librarySummary?: string;
   /** The picker's name for the one row of an encounter without contracts. Defaults to "Standard Fight". */
   readonly entryName?: string;
   /** One short sentence in the detail hero. */
@@ -99,8 +120,8 @@ export interface EncounterPresentation {
   readonly wikiUrl?: string;
   /**
    * The live model `BossPortrait` draws in place of {@link thumb}. Its NPC must be one the
-   * encounter's render config loads, and an `idleSeqId` one it declares, so the trimmed cache
-   * keeps both (`encounterModules.test.ts`).
+   * encounter's render config loads or a lobby statue's, and an `idleSeqId` one that config
+   * declares, so the trimmed cache keeps both (`encounterModules.test.ts`).
    */
   readonly portrait?: BossPortraitConfig;
 }
@@ -156,7 +177,7 @@ export interface EncounterPresentationModule {
   readonly sceneBuilder?: SceneBuilderFactory;
   /** Encounter-supplied NPC interaction data, such as the Feed action on sleeping Duke. */
   readonly localNpcTypes?: ReadonlyMap<number, NpcType>;
-  readonly defaultCamera?: EncounterCameraConfig;
+  readonly defaultCamera?: EncounterCameraConfig | ((viewport?: OpeningViewport) => EncounterCameraConfig);
   /**
    * Opening views for particular run setups, tried in order before {@link defaultCamera}: an
    * encounter whose start setup puts the player somewhere else (the Inferno started on wave 69)
@@ -165,6 +186,11 @@ export interface EncounterPresentationModule {
    * keeps the player's camera.
    */
   readonly setupCameras?: readonly EncounterSetupCamera[];
+  /**
+   * The opening view from the run's own state, tried before {@link setupCameras}: a setup the run
+   * draws at random (Olm's `Random` wall) opens on what it drew. Null falls through.
+   */
+  readonly stateCamera?: (snapshot: EncounterSnapshot) => EncounterCameraConfig | null;
   /** Sounds for the encounter's own events, dispatched only while it is displayed (before core's). */
   readonly audioRules?: SoundRules;
   readonly presentation?: EncounterPresentation;
@@ -220,6 +246,9 @@ const COLOSSEUM_WAVES_CAMERA: EncounterCameraConfig = { yaw: 270, pitch: INFERNO
 /** The view an encounter opens on when it declares no camera of its own. */
 export const FALLBACK_ENCOUNTER_CAMERA: EncounterCameraConfig = { yaw: 180, pitch: DEFAULT_ORBIT_PITCH };
 
+/** Verzik's room view, for every start that opens in the fight. */
+const VERZIK_FIGHT_CAMERA: EncounterCameraConfig = { yaw: 0, pitch: -54, zoom: 235 };
+
 /**
  * Event audio dispatches through the displayed encounter's rules, then the engine's own core rules
  * (`eventAudioRulesFor`), so one encounter's rules never answer another's events.
@@ -234,6 +263,7 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
       title: 'Yama',
       tagline: 'Phase 3 · The Judge of the Dead',
       setupContext: 'Phase 3',
+      librarySummary: 'Phase 3 · Optional contracts',
       blurb: 'Face Yama in the final phase of the fight.',
       wikiUrl: 'https://oldschool.runescape.wiki/w/Yama/Strategies',
       // Negative yaw orbits the camera west of the NPC's southward facing, which turns the face
@@ -247,7 +277,43 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
   {
     kind: 'lobby',
     sceneBuilder: (opts) => createLobbySceneBuilder(opts),
-    defaultCamera: { yaw: 0, pitch: -26.5, zoom: 200 },
+    defaultCamera: (viewport) => {
+      const { width, height, logicalHeight }: OpeningViewport =
+        viewport && viewport.height > 0 ? viewport : { width: 1440, height: 900 };
+      // Fixed keeps the HUD outside its scene. Its shorter camera arm needs a shallower pitch to clear the
+      // launchers; hiding chat lengthens the arm but narrows the frame. Magnification changes neither angle.
+      if (logicalHeight !== undefined) {
+        return { yaw: 0, pitch: logicalHeight === 334 ? -42 : -51, zoom: OSRS_MIN_FOV_SCALE };
+      }
+      const blend = (from: number, to: number, t: number) => from + (to - from) * Math.max(0, Math.min(1, t));
+      // The OSRS camera arm shortens between 434 and 334px. At the widest lens the posed gallery
+      // spans 0.93 scene heights on the long arm, 1.28 on the short one. Only below that fit limit
+      // give up the tips and lower the central group below the minimap.
+      const shortArm = blend(0, 1, (434 - height) / 100);
+      const spare = width / height - blend(0.93, 1.28, shortArm);
+      if (spare < 0) return { yaw: 0, pitch: -31, zoom: OSRS_MIN_FOV_SCALE };
+
+      // Allow 216px for the minimap, or a tenth of the width on very large screens. With 0.34–0.385
+      // heights beside the player, unwind the 6° turn away from the inventory. From 0.40 to 0.48
+      // restore the desktop pitch, leaving 6% sky above the far heads. The wider of those views
+      // can zoom in from 0.435 heights of room until the wing reaches the minimap at zoom 166.
+      const room = Math.min(width / 2 - 216, width * 0.4) / height;
+      const yaw = blend(-6, 0, (room - 0.34) / 0.045);
+      const pitch = blend(-50, -47, (room - 0.4) / 0.08);
+      const zoom = blend(OSRS_MIN_FOV_SCALE, 166, (room - 0.435) / 0.045);
+      // Blend into the sideways phone framing from 490 to 390px. Below that flatten toward
+      // the launchers' clearance angle at 334px. The phone HUD needs a larger turn and full zoom-out.
+      const phone = (490 - height) / 100;
+      const phonePitch = blend(-42, -52, (height - 334) / 56);
+      // At the fit limit, center the two unequal wings with a 1° turn and pitch as steeply as
+      // the far heads permit. Ease back over the extra width the normal view needs on each arm.
+      const space = spare / blend(0.18, 0.4, shortArm);
+      return {
+        yaw: blend(-1, blend(yaw, -9.5, phone), space),
+        pitch: blend(blend(-58, -52, shortArm), blend(pitch, phonePitch, phone), space),
+        zoom: Math.round(blend(zoom, OSRS_MIN_FOV_SCALE, phone)),
+      };
+    },
   },
   {
     kind: 'sol_heredit',
@@ -268,8 +334,10 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
       // The whole Colosseum; Sol Heredit is its wave 12 and stays the portrait. The tagline's parts
       // are the quick search's words for it, so "sol" still finds it.
       title: 'Fortis Colosseum',
+      section: 'Waves',
       tagline: 'Colosseum · Waves 1–11 · Sol Heredit',
       setupContext: 'Waves 1–12',
+      librarySummary: 'Waves 1–12 · Sol Heredit',
       blurb: 'Practice the Fortis Colosseum from any wave, or go straight to Sol Heredit at wave 12.',
       wikiUrl: 'https://oldschool.runescape.wiki/w/Fortis_Colosseum/Strategies',
       // Include the tall crest while centering the face and shoulders, not the helmet alone.
@@ -308,9 +376,11 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
     ],
     presentation: {
       title: 'The Inferno',
+      section: 'Waves',
       // Its parts are the quick search's words for it, so "zuk" finds the Inferno.
       tagline: 'Inferno · Waves 1–68 · TzKal-Zuk',
       setupContext: 'Waves 1–69',
+      librarySummary: 'Waves 1–69 · TzKal-Zuk',
       blurb: 'Practice the Inferno from any wave, or go straight to TzKal-Zuk at wave 69.',
       wikiUrl: 'https://oldschool.runescape.wiki/w/Inferno',
       // TzKal-Zuk stays the encounter's face. The idle is the one the render config loads, named so
@@ -331,7 +401,9 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
     defaultCamera: { yaw: 0, pitch: -57, zoom: 235 },
     presentation: {
       title: 'Duke Sucellus',
+      section: 'Awakened',
       tagline: 'Duke Sucellus · Awakened',
+      librarySummary: 'Opening, vents, bile, orbs or enrage',
       // Awakened is the only mode the simulator plays, so it names the picker's one row and the
       // configurer's context, where the other modes would be offered beside it.
       setupContext: 'Awakened',
@@ -347,6 +419,57 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
         framing: { yaw: -30, pitch: -12, focusHeight: 0.38, span: 0.78 },
       },
     },
+  },
+  {
+    // The common scene: the room, the four NPCs and their cues all come from the render config
+    // (`encounters/renderConfigs.ts`). No audio rules: the attack clips carry their own frame sounds.
+    kind: BANDOS_KIND,
+    // Facing north up the middle row from Shoot-Altar, the altar ahead and the door to the left.
+    // Simulator policy.
+    defaultCamera: { yaw: 0, pitch: -55, zoom: 190 },
+    presentation: {
+      title: 'General Graardor',
+      tagline: "God Wars Dungeon · Bandos' Stronghold",
+      setupContext: 'Solo · in-room respawn',
+      entryName: 'Solo respawn',
+      blurb: 'Start in the room just before Graardor and his sergeants return.',
+      wikiUrl: 'https://oldschool.runescape.wiki/w/General_Graardor/Strategies',
+      portrait: {
+        npcTypeId: GRAARDOR_NPC_ID,
+        idleSeqId: GRAARDOR_SEQS.idle,
+        // Head and shoulders of the standing pose, turned a little off the camera.
+        framing: { yaw: -25, pitch: -8, focusHeight: 0.8, span: 0.45 },
+      },
+    },
+  },
+  {
+    // The common scene plus the earthen shield's glow on the player: the arena, the Doom's three forms, the
+    // larvae, the volatile earth and the earthen shield come from the render config
+    // (`encounters/renderConfigs.ts`); acid, rocks and the burrow hole are scene objects drawn from the
+    // snapshot (`encounters/doom/sceneObjects.ts`). The attack clips carry their own frame sounds; the
+    // server's own sounds are `doomAudioRules`.
+    kind: DOOM_KIND,
+    audioRules: doomAudioRules,
+    sceneBuilder: createDoomSceneBuilder,
+    // Facing north from the arrival tile toward where he surfaces. Simulator policy.
+    defaultCamera: { yaw: 0, pitch: -50, zoom: 200 },
+    presentation: {
+      title: 'Doom of Mokhaiotl',
+      tagline: 'Varlamore · Ruins of Mokhaiotl',
+      setupContext: 'Delve 8',
+      entryName: 'Delve 8',
+      wikiUrl: 'https://oldschool.runescape.wiki/w/Doom_of_Mokhaiotl/Strategies',
+      portrait: {
+        npcTypeId: DOOM_NPC_ID,
+        idleSeqId: DOOM_SEQS.idle,
+        // Square on, and wider than the rest: his two heads stand either side of his body, and a turn swings
+        // one across it. The span keeps his horn tips in the desktop header through the idle; the narrow
+        // phone header crops the horns and keeps both faces.
+        framing: { yaw: 0, pitch: -8, focusHeight: 0.42, span: 2.3 },
+      },
+    },
+    // The Earthen shield tiles option.
+    npcHighlights: doomNpcHighlights,
   },
   {
     // The common scene: the cues are `encounter_visual`, and the render config (`encounters/renderConfigs.ts`)
@@ -388,10 +511,12 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
     ],
     presentation: {
       title: 'The Leviathan',
+      section: 'Awakened',
       tagline: 'The Leviathan · Awakened',
+      librarySummary: 'Opening, tornado or enrage',
       setupContext: 'Awakened',
       entryName: 'Awakened',
-      blurb: 'Start at full health or jump straight to enrage.',
+      blurb: 'Start at full health or jump straight to the tornado or enrage.',
       wikiUrl: 'https://oldschool.runescape.wiki/w/The_Leviathan/Strategies#Awakened_mode',
       // Framing not yet tuned: the model rises about nine tiles out of the pool.
       portrait: {
@@ -408,7 +533,9 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
     defaultCamera: { yaw: 180, pitch: -57, zoom: 235 },
     presentation: {
       title: 'Vardorvis',
+      section: 'Awakened',
       tagline: 'Vardorvis · Awakened',
+      librarySummary: 'Opening, heads, pairs or enrage',
       // Awakened is the only mode the simulator plays, so it names the picker's one row and the
       // configurer's context, where the other modes would be offered beside it.
       setupContext: 'Awakened',
@@ -435,19 +562,77 @@ export const ENCOUNTER_PRESENTATION_MODULES: readonly EncounterPresentationModul
     kind: 'great_olm',
     sceneBuilder: (opts) => createOlmSceneBuilder(opts),
     audioRules: olmAudioRules,
-    // Default start is East wall: face east (yaw 270) across the arena from the southern entrance.
-    defaultCamera: { yaw: 270, pitch: -52, zoom: 220 },
-    setupCameras: [{ mechanics: { [OLM_SIDE_KEY]: 'west' }, camera: { yaw: 90, pitch: -52, zoom: 220 } }],
+    // Faces north through the Mystical Barrier on a P1 opening (without spoiling Random wall before
+    // Olm rises); once inside the room (P2/P3/Head, Start 4:1, or older recordings), faces Olm's
+    // active wall: east (yaw 270) or west (yaw 90).
+    defaultCamera: { yaw: 0, pitch: -52, zoom: 220 },
+    stateCamera: (snapshot) => {
+      if (!isGreatOlmSnapshot(snapshot)) return null;
+      if (snapshot.state.awaitingEntry) return { yaw: 0, pitch: -52, zoom: 220 };
+      return snapshot.state.side === 'west' ? { yaw: 90, pitch: -52, zoom: 220 } : { yaw: 270, pitch: -52, zoom: 220 };
+    },
     presentation: {
       title: 'Great Olm',
+      section: 'Raids',
       tagline: 'Chambers of Xeric · Final Boss',
       setupContext: 'Chambers of Xeric',
+      librarySummary: 'Chambers of Xeric · Solo',
       blurb: 'Face the Great Olm across all three phases and the head phase.',
       wikiUrl: 'https://oldschool.runescape.wiki/w/Chambers_of_Xeric/Strategies#Great_Olm',
-      // Great Olm's combat NPCs (7553-7555) are invisible clickbox dummies whose visible body lives
-      // on wall LOCs, so Olmlet (7520) stands in for the picker portrait; centered on its head and
-      // upper chest with clearance above the fade.
-      portrait: { npcTypeId: OLMLET_NPC_ID, framing: { yaw: -30, pitch: -12, focusHeight: 0.55, span: 0.65 } },
+      portrait: {
+        npcTypeId: OLM_HEAD_NPC_ID,
+        locFigure: OLM_LOC_FIGURE,
+        // Orbit past the statue's leftward gaze to face the title. Keep the horns in frame
+        // through the idle, with the claws and crystal surround just above the bottom fade.
+        framing: { yaw: -62, pitch: -16, focusHeight: 0.57, span: 1.06 },
+      },
+    },
+  },
+  {
+    kind: 'verzik',
+    sceneBuilder: createVerzikSceneBuilder,
+    // The throne view for the Phase 2 entry, which is also what an unset or unknown start runs as
+    // (`readVerzikStart`); the room view for every start that opens in the fight.
+    defaultCamera: { yaw: 0, pitch: -38, zoom: 160 },
+    setupCameras: (['phase-three', 'webs', 'enrage', 'phase-two-combat'] as const).map((verzikStart) => ({
+      mechanics: { verzikStart },
+      camera: VERZIK_FIGHT_CAMERA,
+    })),
+    audioRules: verzikAudioRules,
+    presentation: {
+      title: 'Verzik Vitur',
+      section: 'Raids',
+      tagline: 'Theatre of Blood · Normal Mode',
+      setupContext: 'Verzik Vitur',
+      entryName: 'Verzik Vitur',
+      blurb: 'Start at Phase 2, Phase 3, webs or enrage.',
+      portrait: {
+        npcTypeId: VERZIK_PHASE_THREE_NPC_ID,
+        idleSeqId: VERZIK_PHASE_THREE_SEQS.idle,
+        framing: { yaw: -30, pitch: -12, focusHeight: 0.63, span: 0.65 },
+      },
+    },
+  },
+  {
+    // The common scene: the cues are `encounter_visual`, and the render config brings the floor.
+    kind: WARDENS_KIND,
+    audioRules: wardensAudioRules,
+    // Facing south, from the floor toward the Warden. Simulator policy.
+    defaultCamera: { yaw: 180, pitch: -55, zoom: 220 },
+    presentation: {
+      title: "Tumeken's Warden",
+      section: 'Raids',
+      tagline: 'Tombs of Amascut · Wardens',
+      setupContext: 'Tombs of Amascut',
+      librarySummary: 'Enrage · 1–9 rows',
+      entryName: 'Solo enrage',
+      blurb: 'Dodge lightning as the floor falls away, down to the last row.',
+      wikiUrl: 'https://oldschool.runescape.wiki/w/Tombs_of_Amascut/Strategies',
+      portrait: {
+        // The lobby's standing figure, not the fight's torso, in its own idle. The span leaves his crest headroom.
+        npcTypeId: WARDEN_STANDING_NPC_ID,
+        framing: { yaw: -22, pitch: -8, focusHeight: 0.83, span: 0.38 },
+      },
     },
   },
 ];
@@ -465,22 +650,33 @@ export function encounterPresentationModuleForKind(kind: string): EncounterPrese
   return MODULE_BY_KIND.get(kind);
 }
 
-/** Every encounter's audio rules, in manifest order: the sounds the app's event-audio player preloads. */
+/**
+ * Every encounter's audio rules, in manifest order: the rule sets the app's event-audio player is
+ * built with. Each dispatches only while its encounter is displayed (`eventAudioRulesFor`), and is
+ * warmed only once that encounter's scene has settled (`sceneWarmSoundIds`).
+ */
 export function encounterAudioRules(): readonly SoundRules[] {
   return ENCOUNTER_PRESENTATION_MODULES.flatMap((module) => (module.audioRules ? [module.audioRules] : []));
 }
 
 /**
- * The orbit view `kind` opens on for a run with `mechanics`: the first of its setup cameras that
- * setup matches, else its default, else the default south-facing view.
+ * The orbit view `kind` opens on for a run with `mechanics` and, when given, its opening `snapshot`:
+ * its state camera, else the first of its setup cameras that setup matches, else its default, else
+ * the default south-facing view.
  */
 export function encounterDefaultCamera(
   kind: string,
   mechanics: Readonly<Partial<MechanicsConfig>> = {},
+  snapshot?: EncounterSnapshot,
+  viewport?: OpeningViewport,
 ): EncounterCameraConfig {
   const presentation = encounterPresentationModuleForKind(kind);
+  const fromState = snapshot && presentation?.stateCamera?.(snapshot);
+  if (fromState) return fromState;
   const setup = presentation?.setupCameras?.find((entry) =>
     Object.entries(entry.mechanics).every(([key, value]) => mechanics[key] === value),
   );
-  return setup?.camera ?? presentation?.defaultCamera ?? FALLBACK_ENCOUNTER_CAMERA;
+  if (setup) return setup.camera;
+  const camera = presentation?.defaultCamera;
+  return typeof camera === 'function' ? camera(viewport) : (camera ?? FALLBACK_ENCOUNTER_CAMERA);
 }

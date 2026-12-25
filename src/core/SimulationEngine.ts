@@ -1,5 +1,6 @@
 import { isDizanasQuiver } from '../data/dizanasQuiver';
 import {
+  type EffectOp,
   EMPTY_VIAL_ID,
   getAttackDelayForTrack,
   getItemAction,
@@ -7,11 +8,17 @@ import {
   ITEM_ACTIONS,
   type ItemActionDef,
   type ItemActionOption,
+  type ItemUseRules,
+  isHealingEffect,
+  isItemForbidden,
   isPrepottable,
+  OVERLOAD_SHOCK_SEQ_ID,
+  OVERLOAD_SHOCK_SPOTANIM_ID,
 } from '../data/itemEffects';
 import { applyMonsterStatOverrideToFormulaStats } from '../data/monsterData';
-import { hasPrayerRestorationEnhancement } from '../data/prayerRestoration';
+import { hasPrayerRestorationEnhancement, restorePrayerPoints } from '../data/prayerRestoration';
 import { DEATH_CHARGE_SPELL, MARK_OF_DARKNESS_SPELL } from '../data/spellRunes';
+import { getPulsingEffect } from '../data/toaSupplies';
 import { gracefulRegenBonusPercent } from '../data/weightReducingClothing';
 import { baseEncounterKind, encounterReplayVersion } from '../encounters/catalog';
 import type { ObjTypeLoader } from '../rs/config/objtype/ObjTypeLoader';
@@ -90,6 +97,7 @@ import {
 } from './combat/CombatSystem';
 import {
   calculatePrayerDamage,
+  capToCalculationHp,
   type DamageValue,
   didPrayCorrectly as didPrayCorrectlyShared,
   resolveDamage,
@@ -114,12 +122,15 @@ import {
   playerAttackRefusalMessage,
   registerPlayerAttackIntent,
 } from './combat/player/playerAttackIntent';
+import { facePlayerTowardNpc } from './combat/player/playerFacing';
 import { tickSoulreaperDecay } from './combat/player/soulreaper';
 import {
   activateInstantSpecial,
   endPowerOfDeathOnDamage,
+  type InstantSpecialContext,
   powerOfDeathMeleeMultiplier,
   resolveInstantSpecialActivation,
+  TUMEKENS_LIGHT_EFFECTS,
 } from './combat/player/specialAttacks/instantSpecial';
 import { hasSpecialAttack } from './combat/player/specialAttacks/registry';
 import type { OnKillEffect } from './combat/player/specialAttacks/types';
@@ -154,6 +165,7 @@ import type {
   EncounterInputState,
   EncounterInterfaceClick,
   EncounterIntroConfig,
+  EncounterLocInteractionTarget,
   EncounterNpcDefeat,
   EncounterPlayerAttackStartedInfo,
   EncounterPlayerDamageInfo,
@@ -165,12 +177,14 @@ import type {
   EnvironmentalDamage,
   EquipmentClickSlot,
   HookResult,
+  ImmediateNpcImpact,
   InterfacePress,
   NpcAttackRequest,
+  NpcInteractionReach,
   NpcMovementInfo,
   NpcMovementRequest,
 } from './encounters/types';
-import { resolveDynamic } from './encounters/types';
+import { DEFAULT_NPC_INTERACTION_REACH, resolveDynamic } from './encounters/types';
 import {
   ENGINE_RUN_BOOTSTRAP_VERSION,
   type EngineRunBootstrap,
@@ -180,15 +194,17 @@ import {
 import { emitEncounterVisual } from './events/encounterVisual';
 import { type EmittableGameEvent, TickEvents } from './events/TickEvents';
 import type { EquipSoundKind, GameEvent, OverheadTextSegment } from './events/types';
-import {
-  buildPendingPrayerProjection,
-  type PendingInputOp,
-  type PrayerRestoreProjectionRules,
-  projectPendingPrayerInput,
-} from './inputOps';
+import { isPrayerOp, type PendingInputOp } from './inputOps';
 import type { ItemActionState } from './itemActions';
-import { applyCooldown, applyEffects, canUseAction, consumeItem, isItemActionRefused } from './itemActions';
-import { type MovementResult, playerMoveAutopath, playerMoveToNpc } from './movement';
+import {
+  applyCooldown,
+  applyEffects,
+  canUseAction,
+  consumeItem,
+  isItemActionRefused,
+  restoreRunEnergy,
+} from './itemActions';
+import { type MovementResult, playerMoveAutopath, playerMoveToApproachTiles, playerMoveToNpc } from './movement';
 import { isNpcMovementSuppressed } from './npcCombatMovement';
 import {
   canNpcActThisTurn,
@@ -207,11 +223,14 @@ import {
 import { canNpcTakeStep } from './npcMovementCollision';
 import { npcFootprintsOverlap } from './npcOccupancy';
 import { NpcDefinitionCollection, type NpcDefinitionContext } from './npcs';
-import { applyPlayerPoison, VENOM_THRESHOLD } from './poison';
+import { findPathToAnyTile } from './pathfinder';
+import { applyPlayerPoison, newlyPoisonedMessage, VENOM_THRESHOLD } from './poison';
 import {
+  type PrayerActionStep,
   type PrayerInputOutcome,
   prayerSetLogChanges,
   type QueuedPrayerAction,
+  resolvePrayerActionSteps,
   resolvePrayerActions,
 } from './prayerInput';
 import type { ReplayTakeoverWork } from './replayTakeover';
@@ -415,6 +434,8 @@ export type EngineAction =
   | { type: 'attackTarget'; targetId: ActorId | null }
   | { type: 'manualCast'; spellName: string; targetId: ActorId }
   | { type: 'npcInteraction'; targetId: ActorId }
+  /** A click on an encounter-declared scenery object (`EncounterLocInteractionTarget.key`). */
+  | { type: 'locInteraction'; key: string }
   | { type: 'equipmentSlotClick'; slot: EquipmentClickSlot }
   | ({ type: 'interfaceClick' } & EncounterInterfaceClick)
   /** The client's own answer to a press on an interface, recorded on the press so a replay draws it from the same cycle (`InterfacePress`). The engine ignores it. */
@@ -458,6 +479,8 @@ export class SimulationEngine {
   private encounter: Encounter;
   /** Effective mechanics: encounter defaults, then the player's, then this run's override. */
   private mechanicsConfig: MechanicsConfig;
+  /** The mechanics the run opened with: `mechanicsConfig` as of its last tick-zero edit. */
+  private openingMechanicsConfig: MechanicsConfig;
   private playerMechanicsConfig: Partial<MechanicsConfig> = {};
   /**
    * Mechanics this run alone uses (a practice restart's start wave, a reconstructed run's recorded
@@ -478,7 +501,8 @@ export class SimulationEngine {
   private protectionPrayersDisabledUntilTick = Number.NEGATIVE_INFINITY;
   private lastTickEvents: GameEvent[] = [];
   /** The remaining input may still change the prayer this check is judged against. */
-  private selfDamageHitPending = false;
+  private selfDamageHitPending: { hpBeforeStall: number | undefined } | null = null;
+  private redemptionDamageCap: number | undefined;
   /** True while NPC turns run: an NPC registered then takes its first turn this tick. */
   private npcTurnsRunning = false;
   /** The tick each NPC registered outside NPC turns was added; it first moves and acts the next tick. */
@@ -513,6 +537,8 @@ export class SimulationEngine {
   private lastTickStunned = false;
   /** Run at the start of the next tick; see {@link queueEncounterCommand}. */
   private pendingEncounterCommands: EncounterCommand[] = [];
+  /** See {@link getHostileTargetResets}. Never reset: it only has to differ across a reset. */
+  private hostileTargetResets = 0;
   private completionOwnership: EncounterCompletionOwnership = 'encounter-owned';
   private pendingNpcDefeats: PendingNpcDefeat[] = [];
   private configuredStats: PlayerStats;
@@ -578,6 +604,7 @@ export class SimulationEngine {
     this.encounterRules = this.encounter.getEngineRules?.();
     this.playerMechanicsConfig = { ...(options.mechanics ?? {}) };
     this.mechanicsConfig = mergeMechanicsConfig(this.getEncounterDefaultMechanicsConfig(), this.playerMechanicsConfig);
+    this.openingMechanicsConfig = this.mechanicsConfig;
     this.damageHistory = [];
     this.eventLog = [];
     this.objTypeLoader = options.objTypeLoader ?? null;
@@ -659,11 +686,34 @@ export class SimulationEngine {
       disableProtectionPrayersUntil: (untilTick: number): void => this.disableProtectionPrayersUntil(untilTick),
       teleportPlayer: (position: Coordinate, facing: number): void => this.teleportPlayer(position, facing),
       forceMovePlayer: (position, options): void => this.forceMovePlayer(position, options),
+      walkPlayerTo: (position: Coordinate): void => this.walkPlayerTo(position),
+      drainPlayerPrayer: (points: number): void => this.applyPrayerPointsDelta(-points),
       lockPlayerActionsUntil: (unlockTick: number): void => this.lockPlayerActionsUntil(unlockTick),
       bindPlayerMovementUntil: (unbindTick: number): void => this.bindPlayerMovementUntil(unbindTick),
       releasePlayerMovementBind: (): void => this.releasePlayerMovementBind(),
       refreshEngineRules: (): void => this.refreshEncounterRules(false),
+      replacePlayerInventoryItem: (slotIndex: number, withId: number): void =>
+        this.replacePlayerInventoryItem(slotIndex, withId),
     };
+  }
+
+  /** See {@link EncounterContext.replacePlayerInventoryItem}. */
+  private replacePlayerInventoryItem(slotIndex: number, withId: number): void {
+    const player = this.player();
+    if (!player.inventory[slotIndex]) return;
+    this.setInventory(consumeItem(player.inventory, slotIndex, { type: 'replace', withId }));
+  }
+
+  /** How near the player must be to `npc` for its pending interaction (`Encounter.getNpcInteractionReach`). */
+  private npcInteractionReach(npc: NpcActor): NpcInteractionReach {
+    return this.encounter.getNpcInteractionReach?.(npc.id, this.buildEngineContext()) ?? DEFAULT_NPC_INTERACTION_REACH;
+  }
+
+  private isInNpcInteractionReach(position: Coordinate, npc: NpcActor, reach: NpcInteractionReach): boolean {
+    return (
+      isInAttackRange(position, npc.position, npc.size, reach.range, true, reach.meleeReach) &&
+      !isUnderNpc(position, npc.position, npc.size)
+    );
   }
 
   /**
@@ -739,6 +789,17 @@ export class SimulationEngine {
     });
   }
 
+  /** See {@link EncounterContext.walkPlayerTo}. */
+  private walkPlayerTo(position: Coordinate): void {
+    const player = this.player();
+    const from = player.position;
+    const tile = [...position] as Coordinate;
+    player.pendingItemPickup = null;
+    this.walkTargetDiscarded = true;
+    const didMove = this.applyPlayerMovement(player, { position: tile, stepTiles: [tile] });
+    this.recordPlayerMovement(player, from, didMove, this.worldState.tick);
+  }
+
   /** See {@link EncounterContext.lockPlayerActionsUntil}. */
   private lockPlayerActionsUntil(unlockTick: number): void {
     if (!Number.isSafeInteger(unlockTick)) {
@@ -772,6 +833,7 @@ export class SimulationEngine {
     clearPlayerAttackIntent(player);
     player.pendingItemPickup = null;
     player.pendingNpcInteraction = undefined;
+    player.pendingLocInteraction = undefined;
     this.walkTargetDiscarded = true;
   }
 
@@ -779,8 +841,8 @@ export class SimulationEngine {
    * Whether the tick just advanced discarded the walk target it was given: the player's actions were
    * locked ({@link EncounterContext.lockPlayerActionsUntil}), as the game drops clicks made while the
    * player is delayed, the player's movement was bound ({@link EncounterContext.bindPlayerMovementUntil}),
-   * or the player was teleported or force-moved ({@link EncounterContext.teleportPlayer},
-   * {@link EncounterContext.forceMovePlayer}), which ends the queued walk.
+   * or the player was teleported, force-moved or walked by script ({@link EncounterContext.teleportPlayer},
+   * {@link EncounterContext.forceMovePlayer}, {@link EncounterContext.walkPlayerTo}), which ends the queued walk.
    * Every caller that carries a walk target into the next tick (the live loop,
    * a manual step, the tutorial fast-forward, a replay takeover's resume target) clears it when this
    * is true, so any further state that drops the walk belongs here. A reconstructed engine answers for its last
@@ -878,7 +940,7 @@ export class SimulationEngine {
   private processHookResult(result: HookResult): FailCondition | null {
     if (result === null || result === undefined) return null;
     if (typeof result === 'string') {
-      // Plain string fail condition — suppress stamina failures when infinite stamina is on.
+      // Plain string fail condition — suppress stamina failures when Infinite Run Energy is on.
       if (this.mechanicsConfig.infiniteStamina && result === 'StaminaDepleted') return null;
       return result;
     }
@@ -890,22 +952,8 @@ export class SimulationEngine {
       };
     }
 
-    // Infinite Prayer ignores a drain but keeps a restore; the hook's other effects (a lockout, say) still apply.
-    if (
-      result.prayerPointsDelta !== undefined &&
-      !(this.mechanicsConfig.infinitePrayer && result.prayerPointsDelta < 0)
-    ) {
-      const player = this.player();
-      const previousPoints = player.prayerState.points;
-      player.prayerState = {
-        ...player.prayerState,
-        points: Math.max(
-          0,
-          Math.min(player.prayerState.maxPoints, player.prayerState.points + result.prayerPointsDelta),
-        ),
-      };
-      if (previousPoints > 0 && player.prayerState.points === 0) this.finalizePrayerDepletion(this.worldState.tick);
-    }
+    // The hook's other effects (a lockout, say) apply whether or not Infinite Prayer ignores its drain.
+    if (result.prayerPointsDelta !== undefined) this.applyPrayerPointsDelta(result.prayerPointsDelta);
     if (result.playerStatDrains !== undefined) {
       const player = this.player();
       let stats = player.stats;
@@ -957,7 +1005,9 @@ export class SimulationEngine {
       incomingDamageMultiplier: resolveDynamic(rules?.incomingDamageMultiplier, ctx),
       outgoingDamageMultiplier: resolveDynamic(rules?.outgoingDamageMultiplier, ctx),
       specDamageMultiplier: resolveDynamic(rules?.specialAttacks?.damageMultiplier, ctx),
+      redemptionDamageCap: this.redemptionDamageCap,
       resolveTargetHitDamage: this.targetHitResolver(),
+      resolveCreditedTargetHits: rules?.resolveCreditedTargetHits === true,
       npcHitProtectionOverride: this.npcHitProtectionRule(),
       onDamageApplied: (info) => this.onCombatDamageApplied(info),
       onSourceSelfDamageApplied: () => this.tryRedemption(this.worldState.tick),
@@ -1056,6 +1106,8 @@ export class SimulationEngine {
   }
 
   private initializeWorld(playerStart: Coordinate, inventory: Inventory): void {
+    this.selfDamageHitPending = null;
+    this.redemptionDamageCap = undefined;
     this.worldState.tick = SIMULATION_START_TICK;
     this.worldState.pendingHits = [];
     this.worldState.nextHitSequence = 0;
@@ -1255,6 +1307,7 @@ export class SimulationEngine {
     this.playerMechanicsConfig = { ...config };
     this.mergeMechanicsConfig();
     if (this.worldState.tick === SIMULATION_START_TICK) {
+      this.openingMechanicsConfig = this.mechanicsConfig;
       if (this.encounter.configureRunStart) {
         this.encounter.configureRunStart(this.mechanicsConfig, this.runStartContext());
         // A changed setup can open another stage with its own arena (Sol Heredit's fence or the
@@ -1533,6 +1586,7 @@ export class SimulationEngine {
 
     this.worldState.tick = nextTick;
     this.tickEvents.setTick(nextTick);
+    this.combatSystem.judgeImpactStartPrayers(this.worldState);
 
     this.logEvent({
       tick: nextTick,
@@ -1578,22 +1632,25 @@ export class SimulationEngine {
     if (stunned) {
       this.walkTargetDiscarded = true;
       player.pendingInputOps = player.pendingInputOps.filter(
-        (op) => op.type !== 'attack_target' && op.type !== 'pickup_ground_item',
+        (op) => op.type !== 'attack_target' && op.type !== 'pickup_ground_item' && op.type !== 'loc_interaction',
       );
       player.pendingItemPickup = null;
+      player.pendingLocInteraction = undefined;
       clearPlayerAttackIntent(player);
     }
 
     // BAND 2 — INPUT. Every client op for this tick, in click order.
+    this.redemptionDamageCap = undefined;
     this.processInputBand(nextTick);
 
     // A self-damage item applied its HP loss mid-FIFO but could not adjudicate Redemption there,
     // because a prayer clicked after the item was not lit yet. Resolve it now, with the band
     // drained and before any other damage source runs: deferring further would let a hazard or NPC
     // hit land in between and kill a player whose proc was already earned.
-    if (this.selfDamageHitPending) {
-      this.selfDamageHitPending = false;
-      this.tryRedemption(nextTick);
+    if (this.selfDamageHitPending !== null) {
+      const { hpBeforeStall } = this.selfDamageHitPending;
+      this.selfDamageHitPending = null;
+      this.tryRedemption(nextTick, hpBeforeStall);
     }
 
     const encounterMechanics = this.getEncounterMechanics();
@@ -1633,6 +1690,7 @@ export class SimulationEngine {
       this.lastTickStunned = true;
       this.walkTargetDiscarded = true;
       player.pendingItemPickup = null;
+      player.pendingLocInteraction = undefined;
       clearPlayerAttackIntent(player);
     }
 
@@ -1646,15 +1704,27 @@ export class SimulationEngine {
     const shouldRun = effectiveRunning && player.runEnergy.energy > 0;
 
     let movementResult: MovementResult;
+    const obstacleRule = this.getEncounterRules()?.playerPathObstacle;
+    const obstacle = obstacleRule === undefined ? undefined : resolveDynamic(obstacleRule, this.buildEngineContext());
     // A bound player drops the walk target, keeping the attack intent (EncounterContext.bindPlayerMovementUntil).
     if (nextTick < this.playerMovementUnbindTick) this.walkTargetDiscarded = true;
     const attackNpc = player.attackTarget ? this.worldState.actors.get(player.attackTarget) : undefined;
     const interactionNpc = this.getNpcInteractionTarget(player);
+    const interactionLoc = this.getLocInteractionTarget(player);
     // Locked, bound, stunned or teleported earlier this tick: the walk target is no longer the player's to follow.
     if (this.walkTargetDiscarded) {
       movementResult = { position: [...player.position] as Coordinate, stepTiles: [] };
+    } else if (interactionLoc) {
+      // The route is the engine's, not the click target's: the nearest approach tile from here.
+      movementResult = playerMoveToApproachTiles(player.position, interactionLoc.approachTiles, shouldRun, obstacle);
     } else if (interactionNpc) {
-      movementResult = playerMoveToNpc(player.position, interactionNpc.position, interactionNpc.size, shouldRun);
+      // Already in a widened reach (a ranged Douse), the player stays put; cardinal contact keeps
+      // the route, which is empty beside the NPC anyway.
+      const reach = this.npcInteractionReach(interactionNpc);
+      movementResult =
+        reach !== DEFAULT_NPC_INTERACTION_REACH && this.isInNpcInteractionReach(player.position, interactionNpc, reach)
+          ? { position: [...player.position] as Coordinate, stepTiles: [] }
+          : playerMoveToNpc(player.position, interactionNpc.position, interactionNpc.size, shouldRun, obstacle);
     } else if (attackNpc !== undefined && canPlayerStartAttackOn(player, attackNpc) && attackNpc.kind === 'npc') {
       const npc = attackNpc as NpcActor;
       const { attackRange, meleeReach } = resolvePlayerAttackParams(player, {
@@ -1670,30 +1740,14 @@ export class SimulationEngine {
       if (!underNpc && isInAttackRange(player.position, npc.position, npc.size, effectiveRange, true, effectiveReach)) {
         movementResult = { position: [...player.position] as Coordinate, stepTiles: [] };
       } else {
-        movementResult = playerMoveToNpc(player.position, npc.position, npc.size, shouldRun);
+        movementResult = playerMoveToNpc(player.position, npc.position, npc.size, shouldRun, obstacle);
       }
     } else {
-      movementResult = playerMoveAutopath(player.position, playerClickTarget, shouldRun);
+      movementResult = playerMoveAutopath(player.position, playerClickTarget, shouldRun, obstacle);
     }
     const didMove = this.applyPlayerMovement(player, movementResult);
 
-    this.recordActorHistory(player.history, nextTick, player.position);
-
-    if (didMove) {
-      this.logEvent({
-        tick: nextTick,
-        type: EventType.PLAYER_MOVE,
-        from: [...prevPlayerPos] as Coordinate,
-        to: [...player.position] as Coordinate,
-      });
-
-      this.tickEvents.emit({
-        type: 'movement',
-        actorId: player.id,
-        from: [...prevPlayerPos] as Coordinate,
-        to: [...player.position] as Coordinate,
-      });
-    }
+    this.recordPlayerMovement(player, prevPlayerPos, didMove, nextTick);
 
     // BAND 4 — PLAYER post-move interaction. A forced move holds it for the tick, target kept, so an
     // attack due now fires next tick (Great Olm Crystal Burst recordings: 0 of 16 fired on the shove).
@@ -1729,14 +1783,27 @@ export class SimulationEngine {
       npcMovements,
       setProtectionPrayer,
     );
+    if (interactionNpc && !this.walkTargetDiscarded) {
+      // An NPC option sets the player's face target, as an attack does (`facePlayerTowardNpc`): every
+      // tick the interaction waits, over the steps just taken, and on the tick it resolves. Nothing
+      // re-faces the NPC after that, so the facing holds until the player moves or acts. Observed for
+      // the Great Olm's Douse (RSProx and live kills; great-olm-facts-spec.md) and taken as the game's
+      // rule for every NPC interaction.
+      facePlayerTowardNpc(player, interactionNpc);
+      if (this.isInNpcInteractionReach(player.position, interactionNpc, this.npcInteractionReach(interactionNpc))) {
+        player.pendingNpcInteraction = undefined;
+        this.encounter.onNpcInteraction?.({ kind: 'npcInteraction', targetId: interactionNpc.id }, postPlayerMoveCtx);
+      }
+    }
+    // An object is used on the tick the player stands on one of its approach tiles after moving:
+    // the arrival tick, or the next tick for a click made while already standing there.
     if (
-      interactionNpc &&
+      interactionLoc &&
       !this.walkTargetDiscarded &&
-      isInAttackRange(player.position, interactionNpc.position, interactionNpc.size, 1, true) &&
-      !isUnderNpc(player.position, interactionNpc.position, interactionNpc.size)
+      interactionLoc.approachTiles.some(([x, y]) => x === player.position[0] && y === player.position[1])
     ) {
-      player.pendingNpcInteraction = undefined;
-      this.encounter.onNpcInteraction?.({ kind: 'npcInteraction', targetId: interactionNpc.id }, postPlayerMoveCtx);
+      player.pendingLocInteraction = undefined;
+      this.encounter.onLocInteraction?.({ kind: 'locInteraction', key: interactionLoc.key }, postPlayerMoveCtx);
     }
     for (const damage of this.encounter.processPostTick(postPlayerMoveCtx, encounterMechanics)) {
       this.applyEnvironmentalDamage(damage, nextTick);
@@ -1744,17 +1811,19 @@ export class SimulationEngine {
 
     // Reads the steps just taken, so it closes the player band — as in rsmod,
     // which updates run energy post-tick.
-    const staminaActive = player.activeEffects.some((effect) => effect.type === 'stamina');
-    player.runEnergy = tickRunEnergy(player.runEnergy, {
-      isRunning: player.isRunning,
-      agility: player.stats.agility.current,
-      // ObjTypeLoader caches decoded items; derive from the live loadout so consumption,
-      // swaps, and every other inventory mutation are reflected without invalidation hooks.
-      weight: this.objTypeLoader ? computeTotalWeight(player.equipment, player.inventory, this.objTypeLoader) : 0,
-      gracefulBonusPercent: gracefulRegenBonusPercent(player.equipment),
-      staminaActive,
-      ringOfEnduranceEquipped: player.equipment.ring === RING_OF_ENDURANCE_ITEM_ID,
-    });
+    if (!this.mechanicsConfig.infiniteStamina) {
+      const staminaActive = player.activeEffects.some((effect) => effect.type === 'stamina');
+      player.runEnergy = tickRunEnergy(player.runEnergy, {
+        isRunning: player.isRunning,
+        agility: player.stats.agility.current,
+        // ObjTypeLoader caches decoded items; derive from the live loadout so consumption,
+        // swaps, and every other inventory mutation are reflected without invalidation hooks.
+        weight: this.objTypeLoader ? computeTotalWeight(player.equipment, player.inventory, this.objTypeLoader) : 0,
+        gracefulBonusPercent: gracefulRegenBonusPercent(player.equipment),
+        staminaActive,
+        ringOfEnduranceEquipped: player.equipment.ring === RING_OF_ENDURANCE_ITEM_ID,
+      });
+    }
 
     if (player.runEnergy.energy <= 0 && player.isRunEnabled) {
       player.isRunEnabled = false;
@@ -1812,6 +1881,24 @@ export class SimulationEngine {
       );
     }
     return didMove;
+  }
+
+  /** Record where `tick`'s movement left the player and, if it changed tile, the move itself. */
+  private recordPlayerMovement(player: PlayerActor, from: Coordinate, didMove: boolean, tick: number): void {
+    this.recordActorHistory(player.history, tick, player.position);
+    if (!didMove) return;
+    this.logEvent({
+      tick,
+      type: EventType.PLAYER_MOVE,
+      from: [...from] as Coordinate,
+      to: [...player.position] as Coordinate,
+    });
+    this.tickEvents.emit({
+      type: 'movement',
+      actorId: player.id,
+      from: [...from] as Coordinate,
+      to: [...player.position] as Coordinate,
+    });
   }
 
   /**
@@ -2168,7 +2255,7 @@ export class SimulationEngine {
     );
   }
 
-  private applyNpcImpact(npcAttack: Omit<NpcAttackRequest, 'impactDelayTicks'>): void {
+  private applyNpcImpact(npcAttack: ImmediateNpcImpact): void {
     const attacker = this.worldState.getNpc(npcAttack.attackerId);
     if (!attacker) throw new Error(`applyNpcImpact: attacker '${npcAttack.attackerId}' is not registered`);
     const target = this.worldState.actors.get(npcAttack.targetId);
@@ -2246,7 +2333,8 @@ export class SimulationEngine {
       : undefined;
     if (this.mechanicsConfig.infinitePrayer) {
       // Refilled each tick like Infinite Special Attack, so switching it on mid-fight tops the points up.
-      player.prayerState = { ...player.prayerState, points: player.prayerState.maxPoints };
+      const { points, maxPoints } = player.prayerState;
+      player.prayerState = { ...player.prayerState, points: Math.max(points, maxPoints) };
     } else {
       const prayerResult = tickPrayerDrain(
         player.prayerState,
@@ -2258,6 +2346,12 @@ export class SimulationEngine {
       if (prayerResult.drained) {
         this.finalizePrayerDepletion(nextTick);
       }
+    }
+
+    if (this.mechanicsConfig.infiniteStamina) {
+      // Refilled before this tick's movement, so switching it on at 0 lets the player run at once. Nothing
+      // drains it afterwards: the movement drain in the tick loop and every hook's `runEnergyDelta` are skipped.
+      player.runEnergy = createDefaultRunEnergy();
     }
 
     // Re-read the ring every tick rather than on equip alone: a mid-fight inventory switch changes
@@ -2356,6 +2450,10 @@ export class SimulationEngine {
       spawnNpc: (actor) => this.spawnEncounterNpc(actor),
       despawnNpc: (npcId) => this.despawnEncounterNpc(npcId),
       resetPlayerAttackDelay: (): void => this.resetPlayerAttackDelay(this.player().id, this.worldState.tick),
+      // Only the player's own attack has a delay to waive: a thrall's launch leaves it alone.
+      waivePlayerAttackDelay: (): void => {
+        if (info.sourceId === this.player().id) this.combatSystem.waiveLastAttackDelay(info.sourceId, info.tick);
+      },
     });
   }
 
@@ -2505,6 +2603,15 @@ export class SimulationEngine {
     this.tickEvents.emit({ type: 'npc_graphic_applied', targetId: target.id, spotAnimId, height: 0 });
   }
 
+  private applyKillHeal({ amount, maxOverheal, prayerCost }: NonNullable<OnKillEffect['heal']>): void {
+    const player = this.player();
+    if (!player.alive) return;
+    if (this.mechanicsConfig.infinitePrayer !== true && player.prayerState.points < prayerCost) return;
+    const hpBefore = player.vitals.hp;
+    this.applyEffectsToPlayer([{ op: 'heal_limited_overheal', amount, overhealPercent: 1, maxOverheal }]);
+    if (player.vitals.hp > hpBefore) this.applyPrayerPointsDelta(-prayerCost);
+  }
+
   private applySpecOnKillEffect(player: PlayerActor, effect: OnKillEffect, tick: number): void {
     if (effect.refundSpecEnergy) {
       const SPECIAL_ATTACK_MAX_ENERGY = 100;
@@ -2513,6 +2620,7 @@ export class SimulationEngine {
         energy: Math.min(SPECIAL_ATTACK_MAX_ENERGY, player.specialAttack.energy + effect.refundSpecEnergy),
       };
     }
+    if (effect.heal) this.applyKillHeal(effect.heal);
     if (effect.reduceAttackDelayTicks) {
       this.combatSystem.reduceNextAttackTick(player.id, effect.reduceAttackDelayTicks, tick);
     }
@@ -2788,6 +2896,9 @@ export class SimulationEngine {
       case 'npcInteraction':
         this.queueInput({ type: 'npc_interaction', targetId: action.targetId });
         break;
+      case 'locInteraction':
+        this.queueInput({ type: 'loc_interaction', key: action.key });
+        break;
       case 'equipmentSlotClick':
         this.queueEquipmentSlotClick(action.slot);
         break;
@@ -2895,7 +3006,31 @@ export class SimulationEngine {
 
   public projectSpecialAttackState(additionalOps: readonly PendingInputOp[] = []): boolean {
     const player = this.player();
+    const isToggle = (op: PendingInputOp): boolean => op.type === 'special_attack_toggle';
+    // Only a toggle turns it on, and this runs on every live render: skip working out the queued loadout.
+    if (!player.isSpecialAttackActive && !player.pendingInputOps.some(isToggle) && !additionalOps.some(isToggle)) {
+      return false;
+    }
+    return this.projectPendingInput(additionalOps).specialAttackActive;
+  }
+
+  /**
+   * Predict what the queued inputs will do, walking the FIFO in arrival order as the next tick drains it,
+   * so each sees what the ones before it spent and restored: at zero prayer a restore dose lets a prayer
+   * clicked after it light, and Tumeken's Light can spend the points one would have needed. Answers whether
+   * the special attack ends armed, and which prayer clicks find points left.
+   *
+   * A thrall cast also spends points within a tick but is not predicted. A `prayer_regeneration` or
+   * `prayer_enhance` timer gives none on the tick it is drunk, so neither lights a prayer.
+   */
+  private projectPendingInput(additionalOps: readonly PendingInputOp[] = []): {
+    readonly specialAttackActive: boolean;
+    readonly prayerSteps: readonly PrayerActionStep[];
+  } {
+    const player = this.player();
     let active = player.isSpecialAttackActive;
+    const prayerSteps: PrayerActionStep[] = [];
+    const opQueues = [player.pendingInputOps, additionalOps];
     let loadout: EquipmentInputState = {
       inventory: player.inventory,
       equipment: player.equipment,
@@ -2903,7 +3038,7 @@ export class SimulationEngine {
     };
     let itemState = this.getItemActionState(this.worldState.tick + 1);
     let tracklessItemUsed = false;
-    for (const ops of [player.pendingInputOps, additionalOps]) {
+    for (const ops of opQueues) {
       for (const op of ops) {
         switch (op.type) {
           case 'equip':
@@ -2919,19 +3054,27 @@ export class SimulationEngine {
             break;
           }
           case 'special_attack_toggle': {
-            const projectedPlayer = { ...player, ...loadout, specialAttack: itemState.specialAttack };
+            const projectedPlayer = {
+              ...player,
+              ...loadout,
+              specialAttack: itemState.specialAttack,
+              activeEffects: itemState.activeEffects,
+              prayerState: itemState.prayerState,
+            };
             const activation = resolveInstantSpecialActivation(
               loadout.equipment.weapon,
-              itemState.specialAttack,
-              resolveDynamic(this.encounter.getEngineRules?.()?.specialAttacks?.energyCostMultiplier, {
-                tick: itemState.currentTick,
-                player: projectedPlayer,
-                world: this.worldState,
-              }) ?? 1,
+              projectedPlayer,
+              itemState.currentTick,
+              this.instantSpecialContext(projectedPlayer, itemState.currentTick),
             );
             if (activation !== null) {
               active = false;
-              itemState = { ...itemState, specialAttack: activation.specialAttack };
+              const points = itemState.prayerState.points - (activation.activated ? activation.prayerCost : 0);
+              itemState = {
+                ...itemState,
+                specialAttack: activation.specialAttack,
+                prayerState: { ...itemState.prayerState, points },
+              };
               break;
             }
             if (loadout.equipment.weapon !== undefined && hasSpecialAttack(loadout.equipment.weapon)) {
@@ -2946,7 +3089,7 @@ export class SimulationEngine {
             const item = loadout.inventory[op.inventoryIndex];
             if (!item) break;
             const def = getItemAction(item.id, op.option);
-            if (!def) break;
+            if (!def || isItemForbidden(def, this.itemUseRules())) break;
             const { track, delayTicks } = def;
             if (track === undefined && tracklessItemUsed) break;
             if (def.minHpToUse !== undefined && itemState.playerHP < def.minHpToUse) break;
@@ -2957,7 +3100,7 @@ export class SimulationEngine {
             )
               break;
             if (isItemActionRefused(def.effects, itemState)) break;
-            itemState = this.resolveItemEffects(def, itemState, loadout).newState;
+            itemState = this.resolveItemEffects(def.effects, itemState, loadout).newState;
             loadout = { ...loadout, inventory: this.consumeInventoryItem(loadout.inventory, op.inventoryIndex, def) };
             if (track !== undefined && delayTicks > 0) {
               itemState = {
@@ -2972,9 +3115,12 @@ export class SimulationEngine {
           case 'boost':
           case 'independent':
           case 'quickPrayers':
+            prayerSteps.push({ action: op, hasPrayerPoints: itemState.prayerState.points > 0 });
+            break;
           case 'run_toggle':
           case 'attack_target':
           case 'npc_interaction':
+          case 'loc_interaction':
           case 'pickup_ground_item':
           case 'cast_thrall':
             break;
@@ -2985,7 +3131,7 @@ export class SimulationEngine {
         }
       }
     }
-    return active;
+    return { specialAttackActive: active, prayerSteps };
   }
 
   /**
@@ -3069,6 +3215,7 @@ export class SimulationEngine {
   public setAttackTarget(targetId: ActorId | null): void {
     const player = this.player();
     player.pendingNpcInteraction = undefined;
+    player.pendingLocInteraction = undefined;
     registerPlayerAttackIntent(player, this.worldState, { targetId, manualCastSpell: null });
     if (targetId !== null && player.attackTarget === null) this.emitAttackRefusal(targetId);
   }
@@ -3108,6 +3255,51 @@ export class SimulationEngine {
     return null;
   }
 
+  /** The scenery objects the active encounter lets the player use (`Encounter.getLocInteractionTargets`). */
+  public getLocInteractionTargets(): readonly EncounterLocInteractionTarget[] {
+    return this.encounter.getLocInteractionTargets?.() ?? [];
+  }
+
+  /**
+   * Where a click on the object `key` would walk the player from where they stand now: the approach
+   * tile the route search reaches first, or null for an unknown key. A pure query for the viewport's
+   * destination marker; the engine routes the walk itself each tick.
+   */
+  public getLocInteractionDestination(key: string): Coordinate | null {
+    const target = this.getLocInteractionTargets().find((candidate) => candidate.key === key);
+    if (!target) return null;
+    const from = this.player().position;
+    const route = findPathToAnyTile(from, target.approachTiles);
+    return route[route.length - 1] ?? ([...from] as Coordinate);
+  }
+
+  /**
+   * The object the player has clicked and is walking to use (`EncounterLocInteractionTarget.key`), or
+   * null when none is pending. A pure query; an object click still queued for the next tick is not
+   * pending until that tick's input band takes it.
+   */
+  public getPendingLocInteraction(): string | null {
+    return this.player().pendingLocInteraction ?? null;
+  }
+
+  /**
+   * The ground-item pile the player has clicked Take on and not yet picked up (its `GroundItem.id`),
+   * or null when none is pending. A pure query; a Take still queued for the next tick is not pending
+   * until that tick's input band takes it.
+   */
+  public getPendingItemPickup(): string | null {
+    return this.player().pendingItemPickup?.groundItemId ?? null;
+  }
+
+  private getLocInteractionTarget(player: PlayerActor): EncounterLocInteractionTarget | null {
+    const key = player.pendingLocInteraction;
+    if (key === undefined) return null;
+    const target = this.getLocInteractionTargets().find((candidate) => candidate.key === key);
+    if (player.alive && target && target.approachTiles.length > 0) return target;
+    player.pendingLocInteraction = undefined;
+    return null;
+  }
+
   public queueEquipmentSlotClick(slot: EquipmentClickSlot): void {
     this.pendingEquipmentSlotClicks.push(slot);
   }
@@ -3134,6 +3326,14 @@ export class SimulationEngine {
 
   public getAttackTarget(): ActorId | null {
     return this.player().attackTarget;
+  }
+
+  /**
+   * Whether the player's attack on its target is still on: false once an interface action on the
+   * tick of the attack click (an equip) called the attack off while keeping the target to walk to.
+   */
+  public isAttackInteractionActive(): boolean {
+    return this.player().attackInteractionActive;
   }
 
   public setSelectedAttackStyleIndex(index: number): void {
@@ -3234,29 +3434,23 @@ export class SimulationEngine {
         case 'unequip_ammo':
         case 'unequip_quiver_ammo':
           this.applyEquipmentOp(op, attackOpSeen);
+          // Any click on an inventory item calls off an object the player was walking to use, whether
+          // or not the item op then goes through; the walk goes on. Equipment-tab clicks (the unequip
+          // ops) do not (osrs-docs, Entity Interactions). An object clicked after this op stands.
+          if (op.type === 'equip' || op.type === 'equip_ammo') player.pendingLocInteraction = undefined;
           break;
         case 'use_item':
           tracklessItemUsed = this.applyItemOp(op, attackOpSeen, tracklessItemUsed);
+          player.pendingLocInteraction = undefined;
           break;
         case 'drop_item':
           this.applyDropOp(op, tick);
+          // Drop is an inventory click too: it calls off the object click as eating does, but keeps the
+          // attack (queueDropItem) and the walk.
+          player.pendingLocInteraction = undefined;
           break;
         case 'special_attack_toggle':
-          if (
-            activateInstantSpecial(
-              player,
-              tick,
-              resolveDynamic(this.encounter.getEngineRules?.()?.specialAttacks?.energyCostMultiplier, {
-                tick,
-                player,
-                world: this.worldState,
-              }) ?? 1,
-            )
-          )
-            break;
-          if (player.equipment.weapon !== undefined && hasSpecialAttack(player.equipment.weapon)) {
-            player.isSpecialAttackActive = !player.isSpecialAttackActive;
-          }
+          this.applySpecialAttackToggle(player, tick);
           break;
         case 'run_toggle':
           // Any run-orb interaction drops a ctrl-click walk override, even when a
@@ -3267,20 +3461,38 @@ export class SimulationEngine {
         case 'attack_target':
           registerPlayerAttackIntent(player, this.worldState, op);
           if (op.targetId !== null && player.attackTarget === null) this.emitAttackRefusal(op.targetId);
-          // A new walk/attack click replaces whatever the player was walking to take.
+          // A new walk/attack click replaces whatever the player was walking to take or use.
           player.pendingItemPickup = null;
           player.pendingNpcInteraction = undefined;
+          player.pendingLocInteraction = undefined;
           attackOpSeen = true;
           break;
         case 'npc_interaction':
           if (this.acceptsEncounterInput({ kind: 'npcInteraction', targetId: op.targetId })) {
             clearPlayerAttackIntent(player);
             player.pendingItemPickup = null;
+            player.pendingLocInteraction = undefined;
             player.pendingNpcInteraction = op.targetId;
+            player.lastInteractedNpcId = op.targetId;
+          }
+          break;
+        case 'loc_interaction':
+          // An unknown key (another encounter's recording, a retired object) or one the encounter
+          // refuses is dropped, as a click on nothing would be. An accepted one replaces the attack,
+          // talk or Take the player had in hand.
+          if (
+            this.getLocInteractionTargets().some((target) => target.key === op.key) &&
+            this.acceptsEncounterInput({ kind: 'locInteraction', key: op.key })
+          ) {
+            clearPlayerAttackIntent(player);
+            player.pendingItemPickup = null;
+            player.pendingNpcInteraction = undefined;
+            player.pendingLocInteraction = op.key;
           }
           break;
         case 'pickup_ground_item':
           player.pendingNpcInteraction = undefined;
+          player.pendingLocInteraction = undefined;
           player.pendingItemPickup = { groundItemId: op.groundItemId };
           break;
         case 'cast_thrall':
@@ -3624,6 +3836,65 @@ export class SimulationEngine {
     }
   }
 
+  private instantSpecialContext(player: PlayerActor, tick: number): InstantSpecialContext {
+    const rules = this.encounter.getEngineRules?.();
+    return {
+      energyCostMultiplier: resolveDynamic(rules?.specialAttacks?.energyCostMultiplier, {
+        tick,
+        player,
+        world: this.worldState,
+      }),
+      raid: rules?.raid,
+      infinitePrayer: this.mechanicsConfig.infinitePrayer === true,
+    };
+  }
+
+  /** The special attack click: an instant special goes off now, any other arms or disarms. */
+  private applySpecialAttackToggle(player: PlayerActor, tick: number): void {
+    const activation = activateInstantSpecial(player, tick, this.instantSpecialContext(player, tick));
+    if (activation === null) {
+      if (player.equipment.weapon !== undefined && hasSpecialAttack(player.equipment.weapon)) {
+        player.isSpecialAttackActive = !player.isSpecialAttackActive;
+      }
+      return;
+    }
+    if (!activation.activated) {
+      if (activation.message !== undefined) {
+        this.tickEvents.emit({ type: 'game_message', kind: 'game', segments: [{ text: activation.message }] });
+      }
+      return;
+    }
+    if (activation.visual) this.tickEvents.emit({ type: 'player_graphic_applied', ...activation.visual });
+    if (activation.effect === 'tumekensLight') this.applyEffectsToPlayer(TUMEKENS_LIGHT_EFFECTS);
+    if (activation.prayerCost > 0) this.applyPrayerPointsDelta(-activation.prayerCost);
+  }
+
+  /** What the encounter says about using items, as {@link isItemForbidden} reads it. */
+  private itemUseRules(): ItemUseRules {
+    const rules = this.getEncounterRules();
+    return { raid: rules?.raid, blockHealingPotions: rules?.itemRestrictions?.blockHealingPotions };
+  }
+
+  private commitItemActionState(newState: ItemActionState): void {
+    const player = this.player();
+    player.vitals.hp = newState.playerHP;
+    player.vitals.maxHp = newState.maxHP;
+    player.stats = newState.stats;
+    player.poisonState = newState.poisonState;
+    player.prayerState = newState.prayerState;
+    player.runEnergy = newState.runEnergy;
+    player.specialAttack = newState.specialAttack;
+    player.combatTimers = newState.combatTimers;
+    player.activeEffects = newState.activeEffects;
+  }
+
+  /** Apply effects from no item click (a special, a passive, a supply's pulse), under the encounter's rules. */
+  private applyEffectsToPlayer(effects: readonly EffectOp[]): void {
+    const state = this.getItemActionState(this.worldState.tick);
+    this.commitItemActionState(this.resolveItemEffects(effects, state, this.player()).newState);
+    this.syncVitalsToStats();
+  }
+
   private getItemActionState(tick: number): ItemActionState {
     const player = this.player();
     return {
@@ -3642,24 +3913,17 @@ export class SimulationEngine {
   }
 
   private resolveItemEffects(
-    def: ItemActionDef,
+    effects: readonly EffectOp[],
     state: ItemActionState,
     loadout: Pick<EquipmentInputState, 'equipment' | 'inventory'>,
   ) {
     const itemRules = this.getEncounterRules()?.itemRestrictions;
-    const filteredEffects = def.effects.filter((effect) => {
-      if (
-        itemRules?.blockHealing &&
-        (effect.op === 'heal' ||
-          effect.op === 'heal_formula' ||
-          effect.op === 'overheal' ||
-          effect.op === 'overheal_formula' ||
-          effect.op === 'delayed_heal')
-      )
-        return false;
+    const filteredEffects = effects.filter((effect) => {
+      if (itemRules?.blockHealing && isHealingEffect(effect)) return false;
       if (
         itemRules?.blockPrayerRestore &&
         (effect.op === 'restore_prayer_formula' ||
+          effect.op === 'restore_prayer_full' ||
           effect.op === 'prayer_enhance' ||
           (effect.op === 'apply_timed_effect' && effect.effectType === 'prayer_regeneration'))
       )
@@ -3704,7 +3968,7 @@ export class SimulationEngine {
     if (!item) return tracklessItemUsed;
 
     const def = getItemAction(item.id, action.option);
-    if (!def) return tracklessItemUsed;
+    if (!def || isItemForbidden(def, this.itemUseRules())) return tracklessItemUsed;
 
     const { track, delayTicks } = def;
     const usesTrackCooldown = track !== undefined && delayTicks > 0;
@@ -3727,28 +3991,17 @@ export class SimulationEngine {
     const state = this.getItemActionState(this.worldState.tick);
     // Refused like a click on cooldown: no dose used, no cooldown started, and the player keeps attacking.
     if (isItemActionRefused(def.effects, state)) return tracklessItemUsed;
-    const { filteredEffects, newState } = this.resolveItemEffects(def, state, player);
+    const { filteredEffects, newState } = this.resolveItemEffects(def.effects, state, player);
     const effectApplied = newState !== state;
 
-    player.vitals.hp = newState.playerHP;
-    player.vitals.maxHp = newState.maxHP;
-    player.stats = newState.stats;
-    player.poisonState = newState.poisonState;
-    player.prayerState = newState.prayerState;
-    player.runEnergy = newState.runEnergy;
-    player.specialAttack = newState.specialAttack;
-    player.combatTimers = newState.combatTimers;
-    player.activeEffects = newState.activeEffects;
+    this.commitItemActionState(newState);
 
     // Self-damage items (divine potions, rock cake, locator orb) show a real
     // damage hitsplat in OSRS — which also makes the overhead health bar
     // appear. applyEffects only mutates HP silently, so emit the visual event
     // here. Damage is clamped to the 1-HP floor handleSelfDamage enforces.
     const hasSelfDamage = filteredEffects.some(
-      (effect) =>
-        effect.op === 'self_damage' ||
-        effect.op === 'self_damage_formula' ||
-        (effect.op === 'overload' && effect.selfDamageHits > 0),
+      (effect) => effect.op === 'self_damage' || effect.op === 'self_damage_formula',
     );
     if (effectApplied && hasSelfDamage) {
       const selfDamageDealt = Math.max(0, state.playerHP - newState.playerHP);
@@ -3771,7 +4024,12 @@ export class SimulationEngine {
       //
       // Deferred until the input FIFO finishes draining: a Redemption clicked after the item on
       // this same tick is not lit yet.
-      this.selfDamageHitPending = true;
+      this.selfDamageHitPending = {
+        hpBeforeStall:
+          track === undefined && def.consume.type === 'none'
+            ? state.playerHP
+            : this.selfDamageHitPending?.hpBeforeStall,
+      };
     }
 
     player.inventory = this.consumeInventoryItem(player.inventory, action.inventoryIndex, def);
@@ -3935,8 +4193,17 @@ export class SimulationEngine {
       ) {
         player.prayerState = {
           ...player.prayerState,
-          points: Math.min(player.prayerState.maxPoints, player.prayerState.points + 1),
+          points: restorePrayerPoints(player.prayerState.points, player.prayerState.maxPoints, 1),
         };
+      }
+
+      // Also ahead of it: a silk dressing's last heal lands as it runs out.
+      const pulsing = getPulsingEffect(effect.type);
+      if (pulsing !== undefined && player.alive) {
+        const elapsed = effect.tickDuration - nextTicksRemaining;
+        if (elapsed % pulsing.intervalTicks === 0 && elapsed / pulsing.intervalTicks <= pulsing.pulses) {
+          this.applyEffectsToPlayer(pulsing.effects);
+        }
       }
 
       if (nextTicksRemaining <= 0) {
@@ -3947,6 +4214,9 @@ export class SimulationEngine {
           const cappedHeal = Math.min(player.vitals.maxHp, player.vitals.hp + effect.data.amount);
           player.vitals.hp = Math.max(player.vitals.hp, cappedHeal);
           this.syncVitalsToStats();
+          if (effect.data.runEnergy !== undefined) {
+            player.runEnergy = restoreRunEnergy(player.runEnergy, effect.data.runEnergy);
+          }
         } else if (effect.type === 'overload' && player.alive) {
           // On expiry: heals 50 HP and combat boosts wear off
           // (https://oldschool.runescape.wiki/w/Overload_(Nightmare_Zone)?oldid=15184317);
@@ -3990,6 +4260,19 @@ export class SimulationEngine {
             nextSelfDamageTick: nextData.nextSelfDamageTick + nextData.selfDamageIntervalTicks,
           };
         }
+        // The shock a hit lands after. Not a hit itself: no flinch, and the player's own attack
+        // on the tick keeps the slot (`describePlayerPrimaryEvents`).
+        if (
+          player.alive &&
+          nextData.selfDamageHitsRemaining > 0 &&
+          currentTick === nextData.nextSelfDamageTick - nextData.selfDamageHitDelayTicks
+        ) {
+          this.tickEvents.emit({
+            type: 'player_graphic_applied',
+            spotAnimId: OVERLOAD_SHOCK_SPOTANIM_ID,
+            sequenceId: OVERLOAD_SHOCK_SEQ_ID,
+          });
+        }
         if (
           player.alive &&
           nextData.pulseIntervalTicks > 0 &&
@@ -4004,7 +4287,7 @@ export class SimulationEngine {
       if (effect.type === 'prayer_regeneration' && (effect.tickDuration - nextTicksRemaining) % 12 === 0) {
         player.prayerState = {
           ...player.prayerState,
-          points: Math.min(player.prayerState.maxPoints, player.prayerState.points + 1),
+          points: restorePrayerPoints(player.prayerState.points, player.prayerState.maxPoints, 1),
         };
       }
 
@@ -4152,18 +4435,17 @@ export class SimulationEngine {
    * interface reads this for.
    */
   public resolvePendingPrayerInput(): PrayerInputOutcome {
-    return projectPendingPrayerInput(
-      buildPendingPrayerProjection(this.player(), this.worldState.tick, this.getPrayerRestoreProjectionRules()),
+    const player = this.player();
+    return resolvePrayerActionSteps(
+      {
+        protection: player.activePrayer,
+        boost: player.boostPrayers,
+        independent: player.independentPrayers,
+        quickPrayersActive: player.quickPrayersActive,
+      },
+      // Read on every published state, and most have no prayer click to work out.
+      player.pendingInputOps.some(isPrayerOp) ? this.projectPendingInput().prayerSteps : [],
     );
-  }
-
-  /** See {@link PrayerRestoreProjectionRules}. */
-  public getPrayerRestoreProjectionRules(): PrayerRestoreProjectionRules {
-    const itemRules = this.getEncounterRules()?.itemRestrictions;
-    return {
-      allowed: itemRules?.blockPrayerRestore !== true,
-      ...(itemRules?.prayerRestoreMultiplier === undefined ? {} : { multiplier: itemRules.prayerRestoreMultiplier }),
-    };
   }
 
   /** The encounter's typed payload for the current tick: fight state and visuals together. */
@@ -4273,6 +4555,29 @@ export class SimulationEngine {
   }
 
   /**
+   * An encounter's change to the player's prayer points (a hook's `prayerPointsDelta`, or
+   * `ctx.drainPlayerPrayer`), clamped to `0..max` (a drain counts down from points boosted above it).
+   * Infinite Prayer ignores a drain but keeps a restore; a drain that empties the points switches the
+   * prayers off. `stats.prayer` is mirrored at once, as every other direct change to the points does (a
+   * thrall's cost, a weapon's prayer restore), so a hook outside the damage and timer bands that sync the
+   * vitals leaves no desync behind.
+   */
+  private applyPrayerPointsDelta(delta: number): void {
+    if (this.mechanicsConfig.infinitePrayer && delta < 0) return;
+    const player = this.player();
+    const previousPoints = player.prayerState.points;
+    player.prayerState = {
+      ...player.prayerState,
+      points:
+        delta < 0
+          ? Math.max(0, previousPoints + delta)
+          : restorePrayerPoints(previousPoints, player.prayerState.maxPoints, delta),
+    };
+    if (previousPoints > 0 && player.prayerState.points === 0) this.finalizePrayerDepletion(this.worldState.tick);
+    player.stats = withStatCurrent(player.stats, 'prayer', player.prayerState.points);
+  }
+
+  /**
    * The single shutdown path for "prayer points reached zero".
    *
    * Drain and Redemption both land here so the two cannot drift into different reset shapes.
@@ -4309,7 +4614,7 @@ export class SimulationEngine {
    * on this hit: a 0-damage hit while already under 10% procs (same source). Zeroing the prayers
    * here is also what stops a second hitsplat in the same tick from proccing again.
    */
-  private tryRedemption(tick: number): void {
+  private tryRedemption(tick: number, hpBeforeStall?: number): void {
     const player = this.player();
     if (!player.alive || player.activePrayer !== PrayerType.Redemption || player.prayerState.points <= 0) {
       return;
@@ -4321,6 +4626,7 @@ export class SimulationEngine {
 
     const heal = Math.floor(player.stats.prayer.max * REDEMPTION_HEAL_FRACTION);
     player.vitals.hp = Math.min(maxHp, hp + heal);
+    this.redemptionDamageCap = hpBeforeStall;
 
     this.finalizePrayerDepletion(tick);
     // Infinite Prayer keeps the points; the heal and the prayers going dark still apply, which is
@@ -4409,6 +4715,7 @@ export class SimulationEngine {
 
     this.combatSystem.reset();
     this.applyEncounterArenaConfig(this.encounter);
+    this.openingMechanicsConfig = this.mechanicsConfig;
     this.initializeWorld(playerStart, currentInventory);
     this.player().combatSupplies = currentCombatSupplies;
     this.recalculateEquipmentStats();
@@ -4434,7 +4741,7 @@ export class SimulationEngine {
       if (seen.has(item.id)) continue;
 
       const def = ITEM_ACTIONS[item.id];
-      if (!def || !isPrepottable(def)) continue;
+      if (!def || !isPrepottable(def) || isItemForbidden(def, this.itemUseRules())) continue;
 
       seen.add(item.id);
 
@@ -4600,6 +4907,8 @@ export class SimulationEngine {
         playerPos: this.player().position,
         tick: this.worldState.tick,
         world: this.worldState,
+        releasePlayerMovementBind: () => this.releasePlayerMovementBind(),
+        resetPlayerHostileTargets: () => this.resetPlayerHostileTargets(),
         // Encounter commands are the practice aids, so everything they spawn is tagged here, once,
         // for every encounter. Mechanic toggles then leave these instances alone.
         spawnNpc: (actor) => {
@@ -4614,11 +4923,32 @@ export class SimulationEngine {
   }
 
   /**
+   * How many times an encounter command has reset the player's hostile targets
+   * ({@link EncounterCommandContext.resetPlayerHostileTargets}). A click aimed at an NPC before the
+   * count moved names the replaced fight, whatever now holds that id, so input still in flight
+   * outside the engine (the UI's input-lag buffer) compares it before it applies the click.
+   */
+  public getHostileTargetResets(): number {
+    return this.hostileTargetResets;
+  }
+
+  /** See {@link EncounterCommandContext.resetPlayerHostileTargets}. */
+  private resetPlayerHostileTargets(): void {
+    this.hostileTargetResets += 1;
+    const player = this.player();
+    clearPlayerAttackIntent(player);
+    player.lastAttackTarget = undefined;
+    player.pendingInputOps = player.pendingInputOps.filter((op) => op.type !== 'attack_target' || op.targetId === null);
+    this.thrallSystem.forgetPlayerTargets();
+  }
+
+  /**
    * Practice tool: directly set the current HP of the primary boss NPC.
    * Encounter-agnostic so Practice's boss HP control works for any boss. Returns the
    * HP actually applied.
    */
   public setBossHp(hp: number): number {
+    if (this.encounter.acceptsBossHpChange?.() === false) return 0;
     const npcs = this.worldState.getNpcs();
     const boss = npcs.find((npc) => npc.role === 'boss') ?? npcs[0];
     if (!boss) return 0;
@@ -4688,7 +5018,11 @@ export class SimulationEngine {
       tick,
       damage.prayerReduction,
       damage.playerPosition,
-      { hitsplatType: damage.hitsplatType, checkedPrayer: damage.checkedPrayer },
+      {
+        hitsplatType: damage.hitsplatType,
+        checkedPrayer: damage.checkedPrayer,
+        hpAtCalculation: damage.hpAtCalculation,
+      },
     );
     if (!hit) return;
     const recoilTarget = damage.recoilTargetId === undefined ? null : this.worldState.getNpc(damage.recoilTargetId);
@@ -4711,6 +5045,7 @@ export class SimulationEngine {
       damageOverTime,
       hitsplatType,
       checkedPrayer,
+      hpAtCalculation,
     }: {
       /** A poison or venom pulse: shows its own splat and is held out of Redemption. */
       damageOverTime?: 'poison' | 'venom';
@@ -4718,6 +5053,8 @@ export class SimulationEngine {
       hitsplatType?: EnvironmentalDamage['hitsplatType'];
       /** See {@link EnvironmentalDamage.checkedPrayer}. */
       checkedPrayer?: PrayerType | null;
+      /** See {@link EnvironmentalDamage.hpAtCalculation}. */
+      hpAtCalculation?: number;
     } = {},
   ): number {
     const player = this.player();
@@ -4730,7 +5067,10 @@ export class SimulationEngine {
     }
     const hpBefore = player.vitals.hp;
     if (attackType === 'melee') baseDamage = Math.floor(baseDamage * powerOfDeathMeleeMultiplier(player, tick));
-    const effectiveDamage = calculatePrayerDamage(baseDamage, attackType, overhead, prayerReduction);
+    const effectiveDamage = capToCalculationHp(
+      calculatePrayerDamage(baseDamage, attackType, overhead, prayerReduction),
+      hpAtCalculation,
+    );
 
     if (!this.mechanicsConfig.infiniteHealth) {
       endPowerOfDeathOnDamage(player, effectiveDamage);
@@ -4875,7 +5215,12 @@ export class SimulationEngine {
 
   private applyPoisonToPlayer(severity: number): void {
     const player = this.player();
-    player.poisonState = applyPlayerPoison(player.poisonState, severity, player.equipment.head, this.worldState.tick);
+    const before = player.poisonState;
+    player.poisonState = applyPlayerPoison(before, severity, player.equipment.head, this.worldState.tick);
+    const message = newlyPoisonedMessage(before, player.poisonState);
+    if (message !== undefined) {
+      this.tickEvents.emit({ type: 'game_message', kind: 'game', segments: [{ text: message }] });
+    }
   }
 
   public getFailedCondition(): FailCondition | null {
@@ -4892,6 +5237,11 @@ export class SimulationEngine {
 
   public getMechanicsConfig(): MechanicsConfig {
     return { ...this.mechanicsConfig };
+  }
+
+  /** The mechanics the run opened with, which settings changed since its first tick leave alone. */
+  public getOpeningMechanicsConfig(): Readonly<MechanicsConfig> {
+    return this.openingMechanicsConfig;
   }
 
   public getNpcHistory(npcId: string): Map<TickNumber, Coordinate> {
@@ -4966,6 +5316,11 @@ export class SimulationEngine {
 
   public get markOfDarknessActive(): boolean {
     return this.player().combatTimers.markOfDarknessActiveTicks > 0;
+  }
+
+  /** The live position, as `getState().playerPosition` holds it. */
+  public get playerPosition(): Coordinate {
+    return this.player().position;
   }
 
   public get playerEquipment(): PlayerEquipment {

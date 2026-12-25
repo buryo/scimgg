@@ -92,7 +92,26 @@ export interface EngineRunBootstrap {
 // Version 30: the Blue Moon spear (28988) attacks with Bladed Staff styles and has Break Shackles,
 // and its Last Man Standing copy (29849) takes the styles without the special; an imported setup
 // could already carry either, which attacked as if unarmed before. Version 29 plays back only.
-export const ENGINE_RUN_BOOTSTRAP_VERSION = 30;
+// Version 31: a red-X interaction holds the NPC the player stands under only if it is the NPC the
+// player last attacked or clicked an option on, so a pending Take no longer holds any NPC, and a
+// scenery-object click joins the red-X interactions. Version 30 plays back only.
+// Version 32: Overload (+) shocks the player 2, 4, 6, 8 and 10 ticks after the drink, each hit landing
+// a tick after its shock, instead of hitting on the drink tick and every 2 ticks after. Version 31
+// plays back only.
+// Version 33: many more foods can be eaten (`data/foods.ts`); an imported setup could already carry
+// them, and clicking one did nothing before. Version 32 plays back only.
+// Version 34: the magic shortbow and its (i) (861, 12788) fire arrows and have Snapshot; an imported setup
+// could already carry them, which attacked as if unarmed before. Every bow that fires arrows also fires
+// ice arrows (78), which none did. Version 33 plays back only.
+// Version 35: the Keris partisan of the sun (27291) attacks with Partisan styles and has Tumeken's Light,
+// refused outside the Tombs of Amascut; an imported setup could already carry it, which attacked as if
+// unarmed before. Version 34 plays back only.
+// Version 36: Tumeken's shadow (27275) multiplies the worn magic bonuses for its built-in spell only, not
+// for a spell cast with it in hand. Version 35 plays back only.
+// Version 37: Infinite Run Energy (`infiniteStamina`) keeps run energy full in every fight; before, it only
+// skipped an encounter's own drains, so running still emptied it. With it off, nothing changed. Version 36
+// plays back only.
+export const ENGINE_RUN_BOOTSTRAP_VERSION = 37;
 
 export interface EngineRunConfig {
   completionOwnership: EncounterCompletionOwnership;

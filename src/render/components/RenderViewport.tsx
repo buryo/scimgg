@@ -11,6 +11,7 @@ import { frameIndexAtMs } from '../../core/replayTimeline';
 import type { SimulationEngine } from '../../core/SimulationEngine';
 import { useClickAnimation } from '../../hooks/useClickAnimation';
 import { useDevicePixelRatio } from '../../hooks/useDevicePixelRatio';
+import { isLayoutKeyHeld } from '../../input/holdKeys';
 import { REPLAY_CLICK_OWNERSHIP_PROPS, type WorldClickType } from '../../input/replayClickFeedback';
 import { MAP_SQUARE_SIZE } from '../../rs/map/MapLoader';
 import { WATCH_INPUT_GATED_ATTR } from '../../tutorial/runtime/tutorialInputBoundary';
@@ -51,7 +52,7 @@ import type { PlayerSpeechInput } from '../overlay/overheadSpeech';
 import { setOverheadTextContent } from '../overlay/overheadTextContent';
 import type { PlayerOverheadNumbers } from '../overlay/UIOverlayRenderer';
 import type { RenderContext, SceneBuilderLike } from '../scene/types';
-import { HITSPLAT_SPRITE_BY_TYPE } from './hitsplatSprites';
+import { HITSPLAT_SPRITE_BY_TYPE, HITSPLAT_TEXT_OFFSET_Y_BY_TYPE } from './hitsplatSprites';
 import { canvasPointToClient, type WorldToClient } from './worldToClient';
 
 const BASE_TILE_SIZE = 32;
@@ -86,6 +87,8 @@ interface RenderViewportProps {
   tileIndicatorConfig?: TileIndicatorConfig;
   showNpcHighlights?: boolean;
   npcHighlights?: SceneNpcHighlight[];
+  /** A replay's highlights for the frame on screen, a scrub preview included; replaces `npcHighlights`. */
+  getReplayNpcHighlights?: (state: SimulationState) => SceneNpcHighlight[];
   showTileMarkerLabels?: boolean;
   tileMarkerWidth?: number;
   showLineMarkers?: boolean;
@@ -118,10 +121,13 @@ interface RenderViewportProps {
   playerOverheadNumbers?: PlayerOverheadNumbers;
   showAttackTimerMetronome?: boolean;
   showNpcAttackTimerMetronome?: boolean;
+  /** The Animation Smoothing plugin is on. */
+  animationSmoothing?: boolean;
   /** Entity Hider plugin's options; null while it is off. */
   entityHider?: EntityHiderOptions | null;
   /** TzHaar HP Tracker plugin's options; null while it is off. */
   tzhaarHpTracker?: TzhaarHpTrackerOptions | null;
+  overheadTextPlugins?: RenderContext['options']['overheadTextPlugins'];
   /** Inferno and Colosseum Additions plugins' options, each null while it is off; null for neither. */
   pillarAdditions?: PillarAdditionsPlugins | null;
   /** The loaded encounter's plugin's drawing edits; null for none. */
@@ -156,6 +162,7 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
   tileIndicatorConfig,
   showNpcHighlights = true,
   npcHighlights = [],
+  getReplayNpcHighlights,
   showTileMarkerLabels = true,
   tileMarkerWidth = DEFAULT_TILE_MARKER_WIDTH,
   showLineMarkers = true,
@@ -180,8 +187,10 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
   playerOverheadNumbers,
   showAttackTimerMetronome = false,
   showNpcAttackTimerMetronome = false,
+  animationSmoothing = false,
   entityHider = null,
   tzhaarHpTracker = null,
+  overheadTextPlugins,
   pillarAdditions = null,
   displayEdits = null,
   eventOverrides,
@@ -565,9 +574,6 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
         img.src = spritePath;
         img.setAttribute('data-sprite', spritePath);
       }
-      if (img) {
-        img.style.filter = h.type === 'venom' ? 'brightness(0.55) saturate(1.15)' : 'none';
-      }
 
       el.style.width = `${h.width}px`;
       el.style.height = `${h.height}px`;
@@ -575,6 +581,7 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
       if (text) {
         text.textContent = String(h.amount);
         text.style.fontSize = `${h.fontSize}px`;
+        text.style.top = `${HITSPLAT_TEXT_OFFSET_Y_BY_TYPE[h.type]}px`;
       }
       el.style.left = `${h.screenX - h.width / 2}px`;
       el.style.top = `${h.screenY - h.height / 2}px`;
@@ -620,7 +627,6 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
         const bgImg = document.createElement('img');
         bgImg.crossOrigin = IMAGE_CROSS_ORIGIN;
         bgImg.setAttribute('data-role', 'bg');
-        bgImg.src = '/assets/ui/healthbar/default_back_40px.png';
         bgImg.style.position = 'absolute';
         bgImg.style.top = '0';
         bgImg.style.left = '0';
@@ -642,7 +648,6 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
         const fgImg = document.createElement('img');
         fgImg.crossOrigin = IMAGE_CROSS_ORIGIN;
         fgImg.setAttribute('data-role', 'fg');
-        fgImg.src = '/assets/ui/healthbar/default_front_40px.png';
         fgImg.style.display = 'block';
         fgImg.style.width = '0';
         fgImg.style.height = '100%';
@@ -661,9 +666,18 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
       wrapper.style.left = `${bar.screenX - barW / 2}px`;
       wrapper.style.top = `${bar.screenY - barH / 2}px`;
 
+      const bgImg = wrapper.querySelector('[data-role="bg"]') as HTMLImageElement;
+      if (bgImg && bgImg.getAttribute('data-src') !== bar.backUrl) {
+        bgImg.src = bar.backUrl;
+        bgImg.setAttribute('data-src', bar.backUrl);
+      }
       const fgClip = wrapper.querySelector('[data-role="fg-clip"]') as HTMLDivElement;
       const fgImg = wrapper.querySelector('[data-role="fg"]') as HTMLImageElement;
       if (fgClip && fgImg) {
+        if (fgImg.getAttribute('data-src') !== bar.frontUrl) {
+          fgImg.src = bar.frontUrl;
+          fgImg.setAttribute('data-src', bar.frontUrl);
+        }
         const clipW = healthBarFillWidthPx(bar.ratio, barW);
         fgClip.style.width = `${clipW}px`;
         fgImg.style.width = `${barW}px`;
@@ -820,6 +834,8 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
   tileIndicatorConfigRef.current = tileIndicatorConfig;
   const npcHighlightsRef = useRef(npcHighlights);
   npcHighlightsRef.current = npcHighlights;
+  const getReplayNpcHighlightsRef = useRef(getReplayNpcHighlights);
+  getReplayNpcHighlightsRef.current = getReplayNpcHighlights;
   // Not React state: the hover highlight must reach the frame being drawn now,
   // not the one after a re-render of this whole viewport.
   const hoveredTileRef = useRef<Coordinate | null>(null);
@@ -881,9 +897,13 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
   showAttackTimerMetronomeRef.current = showAttackTimerMetronome;
   const showNpcAttackTimerMetronomeRef = useRef(showNpcAttackTimerMetronome);
   showNpcAttackTimerMetronomeRef.current = showNpcAttackTimerMetronome;
+  const animationSmoothingRef = useRef(animationSmoothing);
+  animationSmoothingRef.current = animationSmoothing;
   const entityHiderRef = useRef(entityHider);
   entityHiderRef.current = entityHider;
   const tzhaarHpTrackerRef = useRef(tzhaarHpTracker);
+  const overheadTextPluginsRef = useRef(overheadTextPlugins);
+  overheadTextPluginsRef.current = overheadTextPlugins;
   tzhaarHpTrackerRef.current = tzhaarHpTracker;
   const pillarAdditionsRef = useRef(pillarAdditions);
   pillarAdditionsRef.current = pillarAdditions;
@@ -1012,6 +1032,7 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
 
       const projectionWithCamera = createProjectionWithCameraRef.current(cameraOffsetRef.current);
 
+      const replayNpcHighlights = replayPresentation && getReplayNpcHighlightsRef.current?.(state);
       const ctx: RenderContext = {
         simulationState: state,
         events: replayPresentation?.events ?? eventOverridesRef.current ?? engineRef.current?.getLastTickEvents() ?? [],
@@ -1020,7 +1041,7 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
           showCoordinates: showCoordinatesRef.current,
           showNpcClickbox: false,
           showTileMarkers: showTileMarkersRef.current,
-          showNpcHighlights: showNpcHighlightsRef.current,
+          showNpcHighlights: replayNpcHighlights !== undefined || showNpcHighlightsRef.current,
           showTileMarkerLabels: showTileMarkerLabelsRef.current,
           tileMarkerWidth: tileMarkerWidthRef.current,
           showLineMarkers: showLineMarkersRef.current,
@@ -1030,8 +1051,10 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
           playerOverheadNumbers: playerOverheadNumbersRef.current,
           showAttackTimerMetronome: showAttackTimerMetronomeRef.current,
           showNpcAttackTimerMetronome: showNpcAttackTimerMetronomeRef.current,
+          animationSmoothing: animationSmoothingRef.current,
           entityHider: entityHiderRef.current,
           tzhaarHpTracker: tzhaarHpTrackerRef.current,
+          overheadTextPlugins: overheadTextPluginsRef.current,
           pillarAdditions: pillarAdditionsRef.current,
           displayEdits: displayEditsRef.current,
           brightness: 0.6,
@@ -1042,7 +1065,11 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
         },
         interaction: {
           hoveredTile: hoveredTileRef.current,
-          targetTile: getTargetTileRef.current ? getTargetTileRef.current() : (targetTileRef.current ?? null),
+          targetTile: replayPresentation
+            ? replayPresentation.destinationTile
+            : getTargetTileRef.current
+              ? getTargetTileRef.current()
+              : (targetTileRef.current ?? null),
         },
         interpolatedTick,
         frameDeltaMs: restoredSample?.deltaMs,
@@ -1051,7 +1078,7 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
         speedMultiplier: speedMultiplierRef.current,
         tileMarkers: tileMarkersRef.current,
         lineMarkers: lineMarkersRef.current,
-        npcHighlights: npcHighlightsRef.current,
+        npcHighlights: replayNpcHighlights ?? npcHighlightsRef.current,
         replayPaused: paused,
         replayHistory: replayPresentation?.replayHistory,
         timeline: {
@@ -1249,8 +1276,8 @@ export const RenderViewport: React.FC<RenderViewportProps> = ({
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      // Alt+wheel resizes UI panels, never the camera (see RenderViewport3D).
-      if (e.altKey) return;
+      // With the Adjust layout key held the wheel resizes UI panels, never the camera (see RenderViewport3D).
+      if (isLayoutKeyHeld(e)) return;
       e.stopPropagation();
       if (isWatchInputGated()) return;
 
